@@ -1,0 +1,28 @@
+创建 src/order_agent/runtime/registry.py：
+
+1. dataclass(frozen=True) ToolDefinition：
+   name, version, description,
+   input_model, output_model, handler,
+   permission: str, risk: Literal["low","medium","high"],
+   timeout_s: float, dependencies: tuple[str,...] = (),
+   source: Literal["local","mcp"] = "local"
+   schema() -> ToolSchema
+
+2. dataclass(frozen=True) ToolSnapshot：
+   tools: Mapping[str, ToolDefinition]   # 用 MappingProxyType 包住
+   provider_tools() -> list[dict]        # 调每个 tool.schema().to_provider_tool()
+
+3. class ToolRegistry：
+   register(tool)：name/version 为空或 timeout_s <= 0 抛 ValueError；
+     key=(name, version) 重复抛 ValueError("duplicate tool: ...")
+   snapshot(routes: Mapping[str,str], enabled: Mapping[str,bool]) -> ToolSnapshot：
+     按 routes（name→version）取；不在 enabled 的跳过；
+     未注册抛 KeyError(f"tool not registered: {name}@{version}")
+
+4. tests/test_registry.py：
+   - 重复注册同名同版本抛 ValueError
+   - snapshot 只返回 routes 里且 enabled=True 的工具
+   - snapshot 返回的 tools 是只读（尝试赋值抛 TypeError）
+   - provider_tools() 格式符合 OpenAI function calling
+
+注意：source 字段只用于日志分类，registry 不做任何 if source 分支。

@@ -1,0 +1,46 @@
+更新 src/order_agent/main.py，实现一个纯对话模式（不接工具），
+让用户在终端里和 LLM 聊一轮，验证模型可用。
+
+1. main.py 的 main() 逻辑：
+   - 解析命令行参数（用 argparse）：
+       --check          只做配置和连接检查，不进入对话
+       --provider NAME  临时覆盖 LLM_PROVIDER（不写回 .env）
+       --model NAME     临时覆盖当前 provider 的 model
+       默认无参数      进入交互对话模式
+   - 加载 Settings，调 settings.resolve_llm() 拿到 api_key/base_url/model
+   - 创建 llm = create_llm(settings)
+   - 创建 history = [{"role":"system","content":SYSTEM_PROMPT}]
+     SYSTEM_PROMPT 从 agent/prompts.py 读，暂时内容：
+     "你是一个简洁的点单助手预演。用户说什么你就简短回应，不要调用工具。"
+   - 进入 while True 循环：
+       user_input = input("\n你> ").strip()
+       如果 user_input in {"exit","quit","q"}：break
+       如果空：continue
+       messages = history + [{"role":"user","content":user_input}]
+       resp = await llm.chat(messages)          # 不传 tools
+       打印 "助手> " + resp.content
+       history.append({"role":"user","content":user_input})
+       history.append({"role":"assistant","content":resp.content})
+   - 退出时打印 "bye"
+   - 捕获 LLMError，打印 "LLM 调用失败: <原因>"，继续循环不退出
+
+2. --check 的输出增加真实连通性验证（可选，加 --ping 参数时）：
+   order-agent --check --ping
+   实际发一条 messages=[{"role":"user","content":"ping"}] 给 LLM，
+   返回内容非空则打印 "LLM ping: ok (latency Xms)"，
+   失败打印 "LLM ping: FAILED: <原因>"，退出码仍为 0。
+
+3. 在 .env.example 之外，确认 .env 存在时能覆盖 .env.example 的默认值，
+   用 python-dotenv 的 load_dotenv(override=True) 或 pydantic Settings 的
+   env_file 机制，在 config.py 里显式指定 env_file=".env"。
+
+4. tests/test_cli_chat.py（mock llm.chat，不联网）：
+   - monkeypatch input 序列 ["你好","exit"]，
+     断言 llm.chat 被调用一次，且 messages 含 system + user
+   - --provider openai 时 create_llm 收到 openai 的 base_url
+   - LLM 抛 LLMError 时循环不崩溃，打印错误后继续
+
+关键约束：
+- 这一段不引入 ToolRegistry、ToolRuntime、AgentLoop，
+  只用 llm.chat() 裸调
+- main.py 里不要出现任何 mcp 或 tool 相关 import

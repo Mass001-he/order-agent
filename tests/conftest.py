@@ -1,0 +1,46 @@
+"""pytest 公共 fixture。
+
+所有测试都在隔离环境下运行：清空 LLM 相关环境变量，避免本机 .env 干扰，
+并重置 Settings 的进程内缓存。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import pytest
+
+from order_agent.config import get_settings
+
+# 所有与 LLM 相关的环境变量，测试前统一清空
+LLM_ENV_KEYS = (
+    "LLM_PROVIDER",
+    "DEEPSEEK_API_KEY",
+    "DEEPSEEK_BASE_URL",
+    "DEEPSEEK_MODEL",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_MODEL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL",
+    "QWEN_API_KEY",
+    "QWEN_BASE_URL",
+    "QWEN_MODEL",
+    "OLLAMA_API_KEY",
+    "OLLAMA_BASE_URL",
+    "OLLAMA_MODEL",
+    # Agent 会话相关，避免本机 .env 里的白名单影响测试
+    "AGENT_PERMISSIONS",
+    "AGENT_USER_ID",
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated_llm_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """隔离本机 .env：清空 LLM 环境变量并重置 Settings 缓存。"""
+    for key in LLM_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()

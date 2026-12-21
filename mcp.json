@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "my-coffee": {
+      "type": "streamable-http",
+      "url": "${LUCKIN_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${LUCKIN_TOKEN}"
+      }
+    },
+    "mcd-mcp": {
+      "type": "streamable-http",
+      "url": "${MCD_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${MCD_TOKEN}"
+      }
+    }
+  }
+}

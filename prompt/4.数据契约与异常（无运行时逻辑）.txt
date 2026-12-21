@@ -1,0 +1,40 @@
+在 order-agent 项目中创建 src/order_agent/runtime/contracts.py，严格按以下实现：
+
+1. StrictModel(BaseModel)，model_config = ConfigDict(extra="forbid")
+
+2. 模型：
+   EmptyInput（无字段）
+   UserLocationOutput: city, area, longitude: float, latitude: float
+   DrinkPreferenceOutput: favorite_product, cup_size,
+     temperature: Literal["热","冰"], sweetness, note
+   McpToolOutput: ok: Literal[True] = True, data: Any = None
+   ToolCall: id: str = Field(min_length=1), name: str = Field(min_length=1),
+     arguments: dict[str, Any]
+   ToolError: code: str, message: str, retryable: bool = False
+   ToolResultMessage: tool_call_id, tool_name, content: str,
+     is_error: bool, error: ToolError|None, details: dict = {}
+
+3. 异常：
+   ArgumentValidationError(ValueError)
+   ToolBusinessError(Exception)，__init__(code, message, *, retryable=False)，
+     保存 self.code / self.message / self.retryable
+
+4. dataclass(frozen=True) ExecutionContext：
+   user_id: str, tenant_id: str,
+   permissions: frozenset[str],
+   approved_call_ids: frozenset[str] = frozenset()
+
+5. dataclass(frozen=True) ToolSchema：
+   name, description, parameters: dict
+   to_provider_tool() 返回 OpenAI function calling 格式
+
+6. Protocol InputModel：model_json_schema() / model_validate(value)
+   Protocol Handler：async __call__(params, context) -> Mapping
+
+7. tests/test_contracts.py：
+   - ToolCall(id="", name="x", arguments={}) 抛 ValidationError
+   - StrictModel 子类多传字段抛 ValidationError
+   - ToolResultMessage.details 默认是独立 dict（不是共享可变对象）
+   - ExecutionContext 是 frozen，改属性抛 FrozenInstanceError
+
+这一段不写 registry、不写 runtime、不写任何 async 执行。

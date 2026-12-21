@@ -1,0 +1,37 @@
+1. 补 executor.py 的 execute 阶段：
+   raw = await asyncio.wait_for(tool.handler(params, context), timeout=tool.timeout_s)
+   异常处理：
+     ToolBusinessError → 保留 exc.code/message/retryable
+     TimeoutError → TIMEOUT, retryable=True
+     其它 Exception → logger.exception + EXECUTION_FAILED, retryable=False
+   finalize：
+     tool.output_model.model_validate(raw) 失败 → INVALID_OUTPUT
+     成功 → ToolResultMessage(is_error=False,
+       content=json.dumps(output.model_dump(), ensure_ascii=False),
+       details={"version","risk","source"})
+   成功日志 logger.info("tool_success tool=%s call_id=%s source=%s ...")，不记参数值
+
+2. 创建 src/order_agent/tools/local.py：
+   _LOCAL_PROFILES 字典，键是 user_id：
+     "cust-1001": {city:"北京", area:"朝阳门", longitude:116.427,
+       latitude:39.911, favorite_product:"生椰拿铁", cup_size:"大杯",
+       temperature:"热", sweetness:"不另外加糖"}
+   _profile_for(context)：未知用户返回安全默认值
+   async get_user_location(params, context)：
+     先 EmptyInput.model_validate(params) 防御式再校验
+     返回 UserLocationOutput 的 dict
+   async get_drink_preference(params, context)：
+     返回 DrinkPreferenceOutput 的 dict，note 字段填提示语
+   两个本地工具的 ToolDefinition 装配函数 build_local_tools()：
+     local_get_user_location: permission="profile:read", risk="low",
+       timeout_s=1.0, dependencies=("local-profile-store",), source="local"
+     local_get_drink_preference: 同上
+
+3. tests/test_local_execution.py：
+   - 构造 ToolRuntime，healthy_dependencies={"local-profile-store"}
+   - 构造 ExecutionContext(user_id="cust-1001",
+       permissions=frozenset({"profile:read"}))
+   - 调 invoke 两个本地工具，断言返回 UserLocationOutput/DrinkPreferenceOutput
+   - 未知 user_id 返回默认值
+   - 缺 profile:read 权限 → PERMISSION_DENIED
+   - handler 内故意 raise RuntimeError → EXECUTION_FAILED

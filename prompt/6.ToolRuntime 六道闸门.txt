@@ -1,0 +1,29 @@
+创建 src/order_agent/runtime/executor.py：
+
+1. class ToolRuntime：
+   __init__(self, enabled: Mapping[str,bool], healthy_dependencies: set[str])
+     enabled 存引用，不拷贝（TOCTOU 防护）
+   async def invoke(self, snapshot, call: ToolCall, context) -> ToolResultMessage
+
+2. prepare 阶段严格按顺序，全部是「判定 + return」，无副作用：
+   闸门1 call.name not in snapshot.tools → TOOL_NOT_FOUND, retryable=False
+   闸门2 not self._enabled.get(tool.name, True) → TOOL_DISABLED, False
+   闸门3 tool.input_model.model_validate(call.arguments) 抛错 → INVALID_ARGUMENT, False
+         details 只记 {"validation_errors": count}
+   闸门4 tool.permission not in context.permissions → PERMISSION_DENIED, False
+   闸门5 tool.risk=="high" and call.id not in context.approved_call_ids
+         → APPROVAL_REQUIRED, False
+   闸门6 任一 dep not in healthy_dependencies → DEPENDENCY_UNAVAILABLE, True
+
+3. 统一错误出口 _error(call, tool, code, message, details=None, retryable=False)：
+   content = json.dumps({"code":code,"message":message}, ensure_ascii=False)
+   返回 ToolResultMessage，logger.warning 记录 tool/call_id/code
+
+4. 这一段 execute 阶段先写占位：
+   raise NotImplementedError("segment 4")
+
+5. tests/test_gates.py：用假 ToolDefinition 和假 handler，逐个触发六道闸门，
+   断言返回的 ToolResultMessage.error.code 和 retryable 正确。
+   特别验证：enabled 在 snapshot 之后被改成 False，invoke 仍能拦下（TOCTOU）。
+
+禁止：executor.py 里出现 if source == "mcp" 之类分支。

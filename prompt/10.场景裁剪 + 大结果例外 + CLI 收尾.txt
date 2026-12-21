@@ -1,0 +1,50 @@
+1. 创建 src/order_agent/scenarios.py：
+   dataclass(frozen=True) Scenario：name, title, prompt, allowed_tools
+   SCENARIOS 字典，5 个场景严格照抄终稿 4.4.2 表格
+   DEFAULT_SCENARIO = "compare"
+   select_routes(routes, allowed_tools)：
+     fnmatchcase 大小写敏感匹配
+     记录命中 pattern，未命中 → logger.warning("scenario_patterns_unmatched ...")
+     子集为空 → RuntimeError("场景工具白名单未匹配到任何可用工具。")
+
+2. 单工具结果上限例外（终稿 4.4.4）：
+   _TOOL_RESULT_LIMITS = {
+     ("mcd-mcp","query-meals"): 40_000,
+     ("mcd-mcp","campaign-calendar"): 40_000,
+   }
+   装配时 limit = _TOOL_RESULT_LIMITS.get((spec.name, remote.name), spec.max_chars)
+   命中则 effective_spec = replace(spec, max_chars=limit)
+   logger.info("result_limit_override server=%s tool=%s max_chars=%d")
+   effective_spec 传给 make_mcp_handler，normalize 无需改动
+
+3. loop_app.py 补全（终稿 4.5）：
+   run_agent(scenario, user_prompt)：
+     校验 DEEPSEEK_API_KEY 缺失 → RuntimeError
+     连接 MCP → build_registry → select_routes(scenario.allowed_tools)
+     enabled = {name: True for name in scenario_routes}
+     snapshot = registry.snapshot(scenario_routes, enabled)
+     runtime = ToolRuntime(enabled, healthy_deps)
+     context = ExecutionContext("cust-1001","demo-tenant",
+       frozenset({"profile:read","coffee:read","coffee:order",
+                  "mcd:read","mcd:order","mcd:coupon","mcd:profile:write"}))
+     裁剪可视化日志（工具数 + schema 字符数，全量 vs 裁剪）
+     AgentLoop(...).run(user_prompt)
+
+4. CLI（终稿 4.5.3）：
+   resolve_cli(argv)：
+     -l/--list → 打印场景清单后 SystemExit(0)
+     首参在 SCENARIOS → 用该场景，剩余参数拼问题
+     否则用 DEFAULT_SCENARIO
+   _print_scenarios() 打印 name/title/工具白名单/默认问题
+   main()：logger.info("scenario_selected ...") → print(await run_agent(...))
+
+5. 入口兜底：
+   Windows stdout/stderr reconfigure(errors="replace")
+   asyncio.run(main()) 外包 try/except RuntimeError，
+   只打印一行 "运行失败: {exc}" 到 stderr
+
+6. tests/test_scenarios.py：
+   - 5 个场景白名单非空
+   - select_routes 通配匹配正确
+   - 某 pattern 未命中 → warning 被触发（caplog）
+   - 白名单全未命中 → RuntimeError

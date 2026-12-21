@@ -1,0 +1,71 @@
+1. 创建 src/order_agent/mcp/config.py：
+   dataclass(frozen=True) ServerSpec：
+     name, url, headers, prefix, api, dependency, max_chars
+   load_server_specs(path)：
+     read_text(encoding="utf-8-sig") 兼容 BOM
+     文件不存在/空/非法 JSON/mcpServers 缺失或为空 → 明确 RuntimeError
+     type 小写归一化必须属于 {streamablehttp, streamable-http, http}
+     url 非空 str，headers 转 {str:str}
+   _SERVER_PROFILES：
+     "my-coffee": {prefix:"coffee", api:"luckin",
+       dependency:"luckin-mcp", max_chars:8000}
+     "mcd-mcp": {prefix:"mcd", api:"mcd",
+       dependency:"mcd-mcp", max_chars:8000}
+   未知 Server 安全默认：prefix 清洗 name，api="generic"，
+     dependency=f"mcp-{name}", max_chars=8000
+
+2. 创建 src/order_agent/mcp/normalize.py：
+   provider_tool_name(prefix, remote_name)：
+     清洗非法字符→_，-→_，f"{prefix}_{safe}"[:64]
+   normalize_mcp_result(spec, result) -> dict：
+     顺序不可调整：
+     1 result.is_error → ToolBusinessError("MCP_TOOL_ERROR", text[:max_chars])
+     2 取 structured_content；None 则 json.loads(content[0].text)；
+       非 JSON 降级 {"text":text}；空文本 {}
+     3 业务码判定按 spec.api：
+       luckin: (code is int and code!=0) or success is False
+       mcd: success is False or (code is int and code!=200)
+       generic: success is False or (code is int and code not in (0,200))
+       失败错误码：luckin→LUCKIN_API_ERROR, mcd→MCD_API_ERROR,
+         generic→MCP_API_ERROR
+     4 成功且含 "data" 键 → 只保留 data
+     5 体积闸门：len(json.dumps(value, ensure_ascii=False)) > spec.max_chars
+       → ToolBusinessError("RESULT_TOO_LARGE", "...请缩小查询范围...",
+         retryable=True)
+     6 返回 {"ok": True, "data": value}
+
+3. 创建 src/order_agent/mcp/handler.py：
+   make_mcp_handler(client, spec, remote_name)：
+     remote_name 用参数捕获闭包钉死
+     内部 await client.call_tool(remote_name, arguments)
+     传输异常 → ToolBusinessError("MCP_TRANSPORT_ERROR",
+       f"远端 MCP 调用失败（{spec.name}）: {exc}", retryable=True)
+     成功 → normalize_mcp_result(spec, result)
+
+4. 创建 src/order_agent/mcp/setup.py：
+   build_registry(discovered) -> (registry, all_routes, healthy_deps)：
+     对每个 (spec, client, tools)：
+       for remote in tools:
+         name = provider_tool_name(spec.prefix, remote.name)
+         permission, risk = 查策略表（未知 fail-closed）
+         构造 ToolDefinition：
+           input_model=JsonSchemaInput(name, remote.input_schema)
+           output_model=McpToolOutput
+           handler=make_mcp_handler(client, spec, remote.name)
+           timeout_s=20.0, dependencies=(spec.dependency,), source="mcp"
+         registry.register(tool)
+     healthy_deps = {"local-profile-store"} ∪ {spec.dependency}
+
+5. loop_app.py 的连接逻辑（终稿 4.5.1）：
+   _QuietAsyncExitStack 隔离清理异常
+   async with stack：逐个 spec 连接，单个失败 logger.error 后 continue
+   全部失败 → RuntimeError("没有可用的 MCP Server...")
+   连接成功 logger.info("mcp_connected ... tools=%d")
+
+6. tests/test_mcp_normalize.py + test_mcp_setup.py（mock client）：
+   - luckin code=0 成功、code=1 失败、success=false 失败
+   - mcd success=true code=200 成功、success=false 失败（is_error 仍 False）
+   - 结果超 max_chars 抛 RESULT_TOO_LARGE 且 retryable=True
+   - 成功结果剥掉 code/msg/success 只留 data
+   - build_registry 后工具名带 coffee_/mcd_ 前缀
+   - 单 Server 连接失败不影响其他 Server

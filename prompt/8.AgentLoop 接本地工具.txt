@@ -1,0 +1,45 @@
+1. 创建 src/order_agent/agent/provider_adapter.py：
+   parse_tool_calls(message) -> (list[ToolCall], list[dict])：
+     逐个 raw.function.arguments → json.loads(... or "{}")，顶层必须是 dict
+     成功 → ToolCall(id, name, arguments)
+     失败 → 补一条回执：
+       {"role":"tool","tool_call_id":raw.id,
+        "content":json.dumps({"code":"INVALID_ARGUMENT",
+          "message":"工具参数不是合法 JSON 对象"}, ensure_ascii=False)}
+   to_provider_tool_message(result: ToolResultMessage) -> dict：
+     {"role":"tool","tool_call_id":result.tool_call_id,"content":result.content}
+
+2. 创建 src/order_agent/agent/loop.py：
+   BASE_SYSTEM_PROMPT 原文照抄终稿 5.1
+   SCENARIO_HINT 原文照抄终稿 5.2
+   class AgentLoop：
+     __init__(self, llm, snapshot, runtime, context, max_rounds=10)
+     async def run(self, user_prompt: str) -> str：
+       messages = [{"role":"system","content":BASE+"\n"+SCENARIO_HINT},
+                   {"role":"user","content":user_prompt}]
+       selected_tools = snapshot.provider_tools()
+       for round_no in 1..max_rounds:
+         response = await llm.chat.completions.create(
+           model=..., messages=messages,
+           tools=selected_tools, tool_choice="auto")
+         assistant_message = response.choices[0].message
+         messages.append(assistant_message.model_dump(exclude_none=True))
+         calls, invalid = parse_tool_calls(assistant_message)
+         if not calls and not invalid:
+           return assistant_message.content or "模型没有返回文本回复。"
+         messages.extend(invalid)
+         for call in calls:
+           result = await self.runtime.invoke(self.snapshot, call, self.context)
+           messages.append(to_provider_tool_message(result))
+       raise RuntimeError("MAX_ROUNDS_EXCEEDED")
+
+3. main.py 加 --local-only 模式：
+   注册两个本地工具，snapshot 只含 local_*，
+   用真实 LLM 跑 AgentLoop。
+   AsyncOpenAI(..., max_retries=0) 必须设。
+
+4. tests/test_loop_local.py（mock llm）：
+   - LLM 返回纯文本 → run() 返回该文本
+   - LLM 返回 tool_call 指向 local_get_user_location → runtime.invoke 被调，
+     第二轮 LLM 收到 role=tool 消息
+   - LLM 返回非法 JSON 参数 → 补回执，不抛异常
