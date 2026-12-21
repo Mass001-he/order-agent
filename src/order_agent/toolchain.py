@@ -7,16 +7,22 @@
 
 MCP 连接的生命周期由 :func:`toolchain_session` 托管：
 连接必须活到整轮对话结束，否则中途的工具调用会失败。
+
+运行中禁用某个 MCP Server：:meth:`ToolChain.refresh` 会重新读 .env 里的
+``MCP_DISABLED_SERVERS``，把该 Server 的工具从快照里摘掉（模型看不见了），
+同时关掉运行时的开关（万一模型还在调，也会被闸门 2 拦下）。
+已有连接不会断开——禁用只影响"能不能调"，不影响"连没连"。
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
-from .mcp.config import ServerSpec
+from .mcp.config import ServerSpec, read_disabled_servers
 from .mcp.connection import Connector, connect_servers
 from .mcp.setup import DiscoveredServer, build_registry
 from .permissions import PermissionGrant, resolve_grants
@@ -32,6 +38,19 @@ DEFAULT_USER_ID = "cust-1001"
 DEFAULT_TENANT_ID = "demo-tenant"
 
 
+@dataclass
+class _LiveState:
+    """会话期间可变的运行时状态。
+
+    ToolChain 对外是 frozen 的只读视图，但"禁用名单""上次读文件的修改时间"
+    这类东西必须能变，所以单独用一个可变对象带着。
+    """
+
+    disabled_servers: frozenset[str] = frozenset()
+    disabled_dependencies: set[str] = field(default_factory=set)
+    env_mtime: float | None = None
+
+
 @dataclass(frozen=True)
 class ToolChain:
     """一次会话挂载的工具链。
@@ -42,6 +61,12 @@ class ToolChain:
         context: 执行上下文（用户、租户、已授予权限）。
         grants: 权限授予结果。
         healthy_dependencies: 当前健康的前置依赖名集合。
+        registry: 工具注册表，重建快照时用。
+        mounted_routes: 已挂载工具的 工具名 -> 版本。
+        enabled: 工具名 -> 是否启用；与 runtime 共享同一份引用。
+        server_dependencies: MCP Server 名 -> 该 Server 的依赖名。
+        env_path: .env 文件位置；用于轮询运行时的禁用名单。
+        live: 会话期间的可变状态。
     """
 
     snapshot: ToolSnapshot
@@ -49,6 +74,12 @@ class ToolChain:
     context: ExecutionContext
     grants: PermissionGrant
     healthy_dependencies: frozenset[str]
+    registry: ToolRegistry
+    mounted_routes: Mapping[str, str]
+    enabled: dict[str, bool]
+    server_dependencies: Mapping[str, str]
+    env_path: Path | None
+    live: _LiveState
 
     @property
     def tool_names(self) -> tuple[str, ...]:
@@ -60,14 +91,87 @@ class ToolChain:
         """本次授予的权限。"""
         return self.context.permissions
 
+    def refresh(self) -> ToolSnapshot:
+        """重新检查禁用名单，必要时重建工具快照。
+
+        运行中改了 .env 里的 ``MCP_DISABLED_SERVERS`` 后，由 AgentLoop 每轮调一次：
+        名单变了就把对应 Server 的工具从快照里摘掉（模型看不见了），
+        同时关掉运行时的开关（万一模型还在调，也会被闸门 2 拦下）。
+        已有连接不重连。
+
+        Returns:
+            当前可见的工具快照。
+        """
+        disabled = self._poll_disabled_servers()
+        if disabled == self.live.disabled_servers:
+            return self.snapshot
+
+        self.live.disabled_servers = disabled
+        self._apply_disabled_servers(disabled)
+        return self.snapshot
+
+    def _poll_disabled_servers(self) -> frozenset[str]:
+        """按 .env 的修改时间判断禁用名单有没有变。
+
+        没变就直接用缓存，避免每轮都去解析文件。
+
+        Returns:
+            当前生效的禁用名单。
+        """
+        if self.env_path is None:
+            return self.live.disabled_servers
+
+        try:
+            mtime = self.env_path.stat().st_mtime
+        except OSError:
+            mtime = None
+        if mtime == self.live.env_mtime:
+            return self.live.disabled_servers
+
+        self.live.env_mtime = mtime
+        return read_disabled_servers(self.env_path)
+
+    def _apply_disabled_servers(self, disabled: frozenset[str]) -> None:
+        """把禁用名单落到运行时开关、健康依赖与快照上。"""
+        # 1) 工具开关：被禁 Server 的工具关掉，其余保持开启
+        for name, version in self.mounted_routes.items():
+            tool = self.registry.get(name, version)
+            server = tool.server
+            is_disabled = server is not None and server in disabled
+            self.runtime.set_tool_enabled(name, not is_disabled)
+
+        # 2) 健康依赖：被禁 Server 的依赖同时摘掉（闸门 6 也会拦）
+        current = {
+            dependency
+            for server, dependency in self.server_dependencies.items()
+            if server in disabled
+        }
+        for dependency in self.live.disabled_dependencies - current:
+            self.runtime.set_dependency_healthy(dependency, True)
+        for dependency in current:
+            self.runtime.set_dependency_healthy(dependency, False)
+        self.live.disabled_dependencies = current
+
+        # 3) 重建快照：被禁的工具从模型可见范围里消失
+        snapshot = self.registry.snapshot(self.mounted_routes, self.enabled)
+        object.__setattr__(self, "snapshot", snapshot)
+
+        logger.info(
+            "toolchain_refreshed disabled_servers=%s visible_tools=%d",
+            ",".join(sorted(disabled)) or "-",
+            len(snapshot.tools),
+        )
+
 
 def build_toolchain(
     discovered: Sequence[DiscoveredServer] = (),
     *,
     include_local: bool = True,
     allowlist: frozenset[str] | None = None,
+    disabled_servers: frozenset[str] = frozenset(),
     user_id: str = DEFAULT_USER_ID,
     tenant_id: str = DEFAULT_TENANT_ID,
+    env_path: Path | None = None,
 ) -> ToolChain:
     """把本地工具与远端工具装配成一条工具链。
 
@@ -75,8 +179,10 @@ def build_toolchain(
         discovered: 已连接的 MCP Server（可为空）。
         include_local: 是否挂载本地画像工具。
         allowlist: 权限白名单；None 表示按已挂载工具的声明全量授予。
+        disabled_servers: 启动时就被禁用的 MCP Server 名。
         user_id: 会话用户标识。
         tenant_id: 会话租户标识。
+        env_path: .env 文件位置；用于运行时轮询禁用名单。
 
     Returns:
         装配好的工具链。
@@ -85,6 +191,7 @@ def build_toolchain(
     routes: dict[str, str] = {}
     healthy: set[str] = set()
     candidates: list[ToolDefinition] = []
+    server_dependencies: dict[str, str] = {}
 
     if discovered:
         mcp_registry, mcp_routes, mcp_healthy = build_registry(discovered)
@@ -93,6 +200,9 @@ def build_toolchain(
         healthy.update(mcp_healthy)
         candidates.extend(
             registry.get(name, version) for name, version in mcp_routes.items()
+        )
+        server_dependencies.update(
+            {server.spec.name: server.spec.dependency for server in discovered}
         )
 
     if include_local:
@@ -133,6 +243,12 @@ def build_toolchain(
         context=context,
         grants=grants,
         healthy_dependencies=frozenset(healthy),
+        registry=registry,
+        mounted_routes=dict(final_routes),
+        enabled=enabled,
+        server_dependencies=server_dependencies,
+        env_path=env_path,
+        live=_LiveState(disabled_servers=disabled_servers),
     )
 
 
@@ -143,11 +259,13 @@ async def toolchain_session(
     include_local: bool = True,
     include_mcp: bool = True,
     allowlist: frozenset[str] | None = None,
+    disabled_servers: frozenset[str] = frozenset(),
     user_id: str = DEFAULT_USER_ID,
     tenant_id: str = DEFAULT_TENANT_ID,
     degrade_on_mcp_failure: bool = True,
     connector: Connector | None = None,
     on_notice: Callable[[str], None] | None = None,
+    env_path: Path | None = None,
 ) -> AsyncIterator[ToolChain]:
     """打开一条工具链，并在整个上下文期间保持 MCP 连接存活。
 
@@ -156,11 +274,13 @@ async def toolchain_session(
         include_local: 是否挂载本地画像工具。
         include_mcp: 是否连接 MCP Server。
         allowlist: 权限白名单；None 表示不限制。
+        disabled_servers: 启动时就被禁用的 MCP Server 名。
         user_id: 会话用户标识。
         tenant_id: 会话租户标识。
         degrade_on_mcp_failure: MCP 全挂时是否降级为"只用本地工具"继续跑。
         connector: 连接器，默认用真实连接；测试可注入假连接器。
         on_notice: 提示回调（打印告警用），默认丢弃。
+        env_path: .env 文件位置；用于运行时轮询禁用名单。
 
     Yields:
         装配好的工具链。
@@ -190,7 +310,9 @@ async def toolchain_session(
             servers,
             include_local=include_local,
             allowlist=allowlist,
+            disabled_servers=disabled_servers,
             user_id=user_id,
             tenant_id=tenant_id,
+            env_path=env_path,
         )
         yield chain

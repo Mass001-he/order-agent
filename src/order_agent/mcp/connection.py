@@ -134,16 +134,26 @@ async def connect_servers(
         connector: 连接器，默认用 :func:`_connect_one`；测试可注入假连接器。
 
     Yields:
-        成功连接的 Server 列表（至少一个）。
+        成功连接的 Server 列表；全部 Server 都被显式禁用时为空列表。
 
     Raises:
-        RuntimeError: 所有 Server 都连接失败。
+        RuntimeError: 有待连接的 Server，但它们全部连接失败。
     """
     connect: Connector = connector or _connect_one
 
     async with _QuietAsyncExitStack() as stack:
         discovered: list[DiscoveredServer] = []
-        for spec in specs:
+        skipped = [spec.name for spec in specs if not spec.enabled]
+        active_specs = [spec for spec in specs if spec.enabled]
+        if skipped:
+            logger.info("mcp_server_disabled servers=%s", ",".join(skipped))
+
+        if not active_specs:
+            # 全部被显式禁用：这是主动选择而非连接失败，不该报错
+            yield []
+            return
+
+        for spec in active_specs:
             try:
                 server = await connect(stack, spec)
             except (KeyboardInterrupt, SystemExit):

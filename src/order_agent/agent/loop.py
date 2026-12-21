@@ -61,6 +61,7 @@ class AgentLoop:
         max_rounds: int = 10,
         model: str | None = None,
         approver: Approver | None = None,
+        snapshot_provider: Callable[[], ToolSnapshot] | None = None,
     ) -> None:
         """初始化循环。
 
@@ -73,12 +74,16 @@ class AgentLoop:
             max_rounds: 最多与模型交互多少轮。
             model: 使用的模型名；为 None 时取客户端的 ``model`` 属性。
             approver: 高风险工具的批准器；为 None 时高风险工具一律不放行。
+            snapshot_provider: 提供最新工具快照的可调用对象。
+                运行中禁用某个 MCP Server 时它会重建快照，
+                被禁的工具从模型可见范围里消失；为 None 时固定用初始快照。
 
         Raises:
             ValueError: 既没有显式传 model，客户端也没有 model 属性。
         """
         self._llm = llm
         self._snapshot = snapshot
+        self._snapshot_provider = snapshot_provider
         self._runtime = runtime
         self._context = context
         self._max_rounds = max_rounds
@@ -131,9 +136,12 @@ class AgentLoop:
             )
         self._messages.append({"role": "user", "content": user_prompt})
         messages = self._messages
-        selected_tools = self._snapshot.provider_tools()
 
         for _round_no in range(1, self._max_rounds + 1):
+            # 每轮都取最新快照：运行中被禁用的工具要能从模型可见范围里消失
+            snapshot = self._current_snapshot()
+            selected_tools = snapshot.provider_tools()
+
             # 传副本给模型：历史列表会在本轮持续追加，
             # 直接传引用会让「本次请求的内容」随后被改写
             response = await self._llm.chat.completions.create(
@@ -158,6 +166,19 @@ class AgentLoop:
 
         raise RuntimeError("MAX_ROUNDS_EXCEEDED")
 
+    def _current_snapshot(self) -> ToolSnapshot:
+        """取当前可见的工具快照。
+
+        有 provider 时每轮向它要最新快照：运行中改 .env 禁用了某个 MCP Server 后，
+        provider 会重建快照，被禁的工具模型就看不见了。
+
+        Returns:
+            当前可见的工具快照。
+        """
+        if self._snapshot_provider is None:
+            return self._snapshot
+        return self._snapshot_provider()
+
     async def _invoke(self, call: ToolCall) -> ToolResultMessage:
         """执行一次工具调用；高风险工具需要先拿到批准。
 
@@ -167,7 +188,8 @@ class AgentLoop:
         Returns:
             工具执行结果；未获批准时返回带 APPROVAL_REQUIRED 的错误结果。
         """
-        tool = self._snapshot.tools.get(call.name)
+        snapshot = self._current_snapshot()
+        tool = snapshot.tools.get(call.name)
         context = self._context
 
         if (
@@ -186,7 +208,7 @@ class AgentLoop:
                 approved_call_ids=context.approved_call_ids | {call.id},
             )
 
-        return await self._runtime.invoke(self._snapshot, call, context)
+        return await self._runtime.invoke(snapshot, call, context)
 
     def _approval_denied(self, call: ToolCall) -> ToolResultMessage:
         """构造“未获批准”的工具结果，让模型知道自己该改口。"""

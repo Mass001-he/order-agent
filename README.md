@@ -73,6 +73,12 @@ order-agent --mcp-config ./mcp.json
       "type": "streamable-http",
       "url": "${LUCKIN_MCP_URL}",
       "headers": { "Authorization": "Bearer ${LUCKIN_TOKEN}" }
+    },
+    "mcd-mcp": {
+      "type": "streamable-http",
+      "url": "${MCD_MCP_URL}",
+      "headers": { "Authorization": "Bearer ${MCD_TOKEN}" },
+      "enabled": false
     }
   }
 }
@@ -82,6 +88,52 @@ order-agent --mcp-config ./mcp.json
 - 已知 Server 有固定画像：`my-coffee` → 前缀 `coffee`、协议 `luckin`；`mcd-mcp` → 前缀 `mcd`、协议 `mcd`；
 - 未知 Server 自动用安全默认：前缀取清洗后的名字、协议 `generic`、依赖 `mcp-<名字>`；
 - 文件不存在 / 为空 / 非法 JSON / 缺 `mcpServers`，都会直接报错，不会静默跳过。
+
+### 禁用某个 MCP Server
+
+不想用某个 Server 时，给它加 `"enabled": false`：
+
+```json
+"mcd-mcp": { "type": "streamable-http", "url": "${MCD_MCP_URL}", "enabled": false }
+```
+
+被禁用的 Server **连接前就被跳过**（不发请求、不消耗 token），
+它的工具也**不会进注册表**——不是"降权"，而是彻底不存在。
+可写布尔，也接受 `"false"` / `"0"` / `"no"` / `"off"` 字符串写法。
+
+也可以在 `.env` 里禁用（逗号分隔的 Server 名，大小写不敏感）：
+
+```
+MCP_DISABLED_SERVERS=mcd-mcp
+```
+
+环境变量只能**额外禁用**，不能反过来启用配置文件里已禁用的 Server。
+两者可以叠加：`mcp.json` 禁用 + 环境变量禁用，效果一致。
+
+### 运行中禁用（热生效）
+
+会话启动后直接改 `.env` 里的 `MCP_DISABLED_SERVERS`，**下一轮对话就生效**，
+不用重启：
+
+```
+# 改之前
+MCP_DISABLED_SERVERS=
+# 改之后：麦当劳的服务立刻下线
+MCP_DISABLED_SERVERS=mcd-mcp
+```
+
+生效时做三件事：
+
+1. 该 Server 的工具从**模型可见范围**里消失（模型不会再去调它）；
+2. 运行时的工具开关同步关掉（万一模型还在调，会被闸门 2 以 `TOOL_DISABLED` 拦下）；
+3. 该 Server 的健康依赖同步摘掉（闸门 6 再兜一层）。
+
+已建立的 MCP 连接**不会断开**——禁用只影响“能不能调”，不影响“连没连”；
+想重新启用，把这一行改回空即可。
+
+实现上按 `.env` 的修改时间判断有没有变，没变就不重新解析文件。
+注意读的是**文件**而不是进程环境变量：`load_dotenv` 只写不删，
+你把某一行从 `.env` 里删掉后，环境变量里的旧值还留着，会读到过期数据。
 
 远端工具在 provider 侧的名字是 `{前缀}_{远端名}`（非法字符转下划线，最长 64 字符）；
 权限与风险查策略表决定，认不出来的工具默认**无权限 + 高风险**（fail-closed）。
@@ -97,6 +149,7 @@ order-agent --mcp-config ./mcp.json
    无权限 + 高风险。
 2. **白名单**：`--allow-permission` 或 `.env` 里的 `AGENT_PERMISSIONS` 指定允许的权限；
    白名单外的工具直接不进快照（模型看不见，也不会去调必然被拒的工具）。
+   注意白名单是**工具级**的；想整个关掉某个 Server，请用上面的 `enabled` 开关。
 3. **运行时闸门**：调用时再校验一次权限；`risk=high` 的工具必须先拿到批准，
    未批准会回一条 `APPROVAL_REQUIRED` 给模型，让它自己改口。
 
@@ -153,7 +206,7 @@ src/order_agent/
 │   ├── factory.py  # create_llm(settings)
 │   └── provider.py # ChatResponse / OpenAICompatibleProvider
 ├── mcp/            # MCP 接入层
-│   ├── config.py   # ServerSpec / load_server_specs（读 mcp.json）
+│   ├── config.py   # ServerSpec / load_server_specs（读 mcp.json）/ 禁用名单解析
 │   ├── connection.py # connect_servers（连接 + 生命周期托管，原 loop_app.py）
 │   ├── handler.py  # make_mcp_handler（远端调用 -> 内部 handler）
 │   ├── normalize.py# provider_tool_name / normalize_mcp_result（结果归一化）

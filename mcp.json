@@ -12,7 +12,8 @@
       "url": "${MCD_MCP_URL}",
       "headers": {
         "Authorization": "Bearer ${MCD_TOKEN}"
-      }
+      },
+      "enabled": false
     }
   }
 }

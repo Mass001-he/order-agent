@@ -30,6 +30,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # .env 位置：优先项目根目录，其次当前工作目录
 ENV_FILE = PROJECT_ROOT / ".env"
 
+# 本次实际加载的 .env 路径；运行中改这个文件才能被感知到
+_ACTIVE_ENV_FILE: Path = ENV_FILE
+
 
 def load_env_file(path: Path | None = None) -> bool:
     """加载 .env，把其中的值写入 os.environ。
@@ -47,7 +50,20 @@ def load_env_file(path: Path | None = None) -> bool:
     target = path if path is not None else ENV_FILE
     if path is None and not target.is_file():
         target = Path.cwd() / ".env"
+    global _ACTIVE_ENV_FILE
+    _ACTIVE_ENV_FILE = target
     return load_dotenv(dotenv_path=target, override=True)
+
+
+def active_env_file() -> Path:
+    """返回本次实际加载的 .env 路径。
+
+    运行中修改这个文件，才能被运行时的禁用名单轮询感知到。
+
+    Returns:
+        .env 文件路径。
+    """
+    return _ACTIVE_ENV_FILE
 
 
 # 导入本模块即加载 .env
@@ -96,6 +112,8 @@ class Settings(BaseModel):
     luckin_token: str | None = None
     mcd_mcp_url: str = "https://open.mcd.cn/mcp"
     mcd_token: str | None = None
+    # 被禁用的 MCP Server 名单（逗号分隔的 server 名），可额外禁用 mcp.json 里启用的 Server
+    mcp_disabled_servers: str | None = None
 
     # ---- Agent 会话 ----
     # 权限白名单（逗号分隔）；留空表示按已挂载工具的声明全量授予

@@ -33,6 +33,7 @@ LLM_ENV_KEYS = (
     # Agent 会话相关，避免本机 .env 里的白名单影响测试
     "AGENT_PERMISSIONS",
     "AGENT_USER_ID",
+    "MCP_DISABLED_SERVERS",
 )
 
 

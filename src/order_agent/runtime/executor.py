@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,7 +48,7 @@ class ToolRuntime:
 
     def __init__(
         self,
-        enabled: Mapping[str, bool],
+        enabled: MutableMapping[str, bool],
         healthy_dependencies: set[str],
     ) -> None:
         """初始化运行时。
@@ -56,10 +56,34 @@ class ToolRuntime:
         Args:
             enabled: 工具名 -> 是否启用。**存引用、不拷贝**：
                 快照生成之后再把某个工具关掉，这里依然能立刻拦下（TOCTOU 防护）。
-            healthy_dependencies: 当前健康的前置依赖名集合。
+            healthy_dependencies: 当前健康的前置依赖名集合。**存引用**，
+                可在运行时增删。
         """
         self._enabled = enabled
         self._healthy_dependencies = healthy_dependencies
+
+    def set_tool_enabled(self, name: str, enabled: bool) -> None:
+        """运行时开关一个工具。
+
+        闸门 2 读的就是这份实时引用，所以这里一改，下一次调用立刻被拦下。
+
+        Args:
+            name: 工具名。
+            enabled: 是否启用。
+        """
+        self._enabled[name] = enabled
+
+    def set_dependency_healthy(self, dependency: str, healthy: bool) -> None:
+        """运行时调整一个前置依赖的健康状态。
+
+        Args:
+            dependency: 依赖名。
+            healthy: 是否健康。
+        """
+        if healthy:
+            self._healthy_dependencies.add(dependency)
+        else:
+            self._healthy_dependencies.discard(dependency)
 
     async def invoke(
         self,

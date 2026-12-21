@@ -384,6 +384,10 @@ def build_registry(
     for item in discovered:
         server = _as_discovered(item)
         spec = server.spec
+        if not spec.enabled:
+            # 被禁用的 Server：连接层已跳过，这里再兜一次，保证它不进注册表
+            logger.info("mcp_registry_skip_disabled server=%s", spec.name)
+            continue
         healthy_dependencies.add(spec.dependency)
 
         for remote in server.tools:
@@ -407,6 +411,7 @@ def build_registry(
                 timeout_s=MCP_TIMEOUT_S,
                 dependencies=(spec.dependency,),
                 source="mcp",
+                server=spec.name,
             )
             registry.register(tool)
             routes[name] = tool.version

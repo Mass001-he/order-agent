@@ -30,9 +30,20 @@ from openai import APIError, AsyncOpenAI
 
 from .agent.loop import AgentLoop
 from .agent.prompts import SYSTEM_PROMPT
-from .config import SUPPORTED_PROVIDERS, ConfigurationError, Settings, get_settings
+from .config import (
+    SUPPORTED_PROVIDERS,
+    ConfigurationError,
+    Settings,
+    active_env_file,
+    get_settings,
+)
 from .llm import LLMError, create_llm
-from .mcp.config import ServerSpec, load_server_specs
+from .mcp.config import (
+    ServerSpec,
+    apply_disabled_servers,
+    load_server_specs,
+    parse_disabled_servers,
+)
 from .mcp.connection import DEFAULT_CONFIG_PATH
 from .permissions import merge_allowlists
 from .runtime.contracts import ToolCall
@@ -246,11 +257,15 @@ def _chat(settings: Settings) -> None:
     print("bye")
 
 
-def _load_specs(config_path: str) -> tuple[ServerSpec, ...]:
+def _load_specs(
+    config_path: str,
+    disabled_servers: frozenset[str] = frozenset(),
+) -> tuple[ServerSpec, ...]:
     """读取 MCP 配置。
 
     Args:
         config_path: 配置文件路径。
+        disabled_servers: 额外禁用的 Server 名（来自环境变量）。
 
     Returns:
         规范化后的 ServerSpec 列表。
@@ -259,9 +274,10 @@ def _load_specs(config_path: str) -> tuple[ServerSpec, ...]:
         ConfigurationError: 配置文件不存在或不合法。
     """
     try:
-        return load_server_specs(config_path)
+        specs = load_server_specs(config_path)
     except RuntimeError as exc:
         raise ConfigurationError(f"MCP 配置错误: {exc}") from exc
+    return apply_disabled_servers(specs, disabled_servers)
 
 
 def _make_approver():
@@ -332,6 +348,7 @@ async def _agent_session(
     include_local: bool,
     include_mcp: bool,
     allowlist: frozenset[str] | None,
+    disabled_servers: frozenset[str],
     user_id: str,
     mcp_config_path: str,
 ) -> None:
@@ -341,7 +358,7 @@ async def _agent_session(
     specs: tuple[ServerSpec, ...] = ()
     if include_mcp:
         try:
-            specs = _load_specs(mcp_config_path)
+            specs = _load_specs(mcp_config_path, disabled_servers)
         except ConfigurationError as exc:
             if not include_local:
                 print(f"配置错误: {exc}")
@@ -356,9 +373,11 @@ async def _agent_session(
             include_local=include_local,
             include_mcp=include_mcp,
             allowlist=allowlist,
+            disabled_servers=disabled_servers,
             user_id=user_id,
             degrade_on_mcp_failure=include_local,
             on_notice=_notice,
+            env_path=active_env_file(),
         ) as chain:
             if not chain.tool_names:
                 print("没有可用的工具，请检查 MCP 配置与权限白名单。")
@@ -371,6 +390,7 @@ async def _agent_session(
                 chain.context,
                 model=model,
                 approver=_make_approver(),
+                snapshot_provider=chain.refresh,
             )
             _print_banner(settings, model, chain)
             await _repl(agent)
@@ -385,6 +405,7 @@ async def _list_tools(
     include_local: bool,
     include_mcp: bool,
     allowlist: frozenset[str] | None,
+    disabled_servers: frozenset[str],
     user_id: str,
     mcp_config_path: str,
 ) -> None:
@@ -392,7 +413,7 @@ async def _list_tools(
     specs: tuple[ServerSpec, ...] = ()
     if include_mcp:
         try:
-            specs = _load_specs(mcp_config_path)
+            specs = _load_specs(mcp_config_path, disabled_servers)
         except ConfigurationError as exc:
             if not include_local:
                 print(f"配置错误: {exc}")
@@ -404,10 +425,17 @@ async def _list_tools(
         include_local=include_local,
         include_mcp=include_mcp,
         allowlist=allowlist,
+        disabled_servers=disabled_servers,
         user_id=user_id,
         degrade_on_mcp_failure=include_local,
         on_notice=_notice,
+        env_path=active_env_file(),
     ) as chain:
+        # 反映 .env 里的最新禁用名单
+        chain.refresh()
+        disabled = [spec.name for spec in specs if not spec.enabled]
+        if disabled:
+            print(f"已禁用的 MCP Server（不连接、不注册）：{', '.join(disabled)}")
         print(f"共挂载 {len(chain.tool_names)} 个工具：")
         for name in chain.tool_names:
             tool = chain.snapshot.tools[name]
@@ -449,6 +477,7 @@ def main(argv: list[str] | None = None) -> None:
 
     include_local, include_mcp = _resolve_modes(args)
     allowlist = merge_allowlists(args.allow_permission, settings.agent_permissions)
+    disabled_servers = parse_disabled_servers(settings.mcp_disabled_servers)
     user_id = args.user_id or settings.agent_user_id
 
     if args.list_tools:
@@ -458,6 +487,7 @@ def main(argv: list[str] | None = None) -> None:
                     include_local=include_local,
                     include_mcp=include_mcp,
                     allowlist=allowlist,
+                    disabled_servers=disabled_servers,
                     user_id=user_id,
                     mcp_config_path=args.mcp_config,
                 )
@@ -487,6 +517,7 @@ def main(argv: list[str] | None = None) -> None:
                 include_local=include_local,
                 include_mcp=include_mcp,
                 allowlist=allowlist,
+                disabled_servers=disabled_servers,
                 user_id=user_id,
                 mcp_config_path=args.mcp_config,
             )

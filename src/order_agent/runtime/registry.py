@@ -37,6 +37,8 @@ class ToolDefinition:
         timeout_s: 单次执行超时时间（秒）。
         dependencies: 前置依赖的工具名。
         source: 工具来源，仅用于日志分类。
+        server: 所属 MCP Server 名；本地工具为 None。
+            运行时按 Server 整台禁用时，靠它把工具归到对应的 Server。
     """
 
     name: str
@@ -50,6 +52,7 @@ class ToolDefinition:
     timeout_s: float
     dependencies: tuple[str, ...] = ()
     source: Literal["local", "mcp"] = "local"
+    server: str | None = None
 
     def schema(self) -> ToolSchema:
         """生成给 LLM provider 使用的工具声明。
