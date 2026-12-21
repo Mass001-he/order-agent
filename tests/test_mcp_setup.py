@@ -116,9 +116,11 @@ def test_build_registry_uses_policy_table_for_permissions() -> None:
     calendar = registry.get("mcd_campaign_calendar", routes["mcd_campaign_calendar"])
     order = registry.get("mcd_create_order", routes["mcd_create_order"])
 
-    assert (meals.permission, meals.risk) == ("mcd:read", "low")
-    assert (calendar.permission, calendar.risk) == ("mcd:read", "low")
-    assert (order.permission, order.risk) == ("mcd:order", "high")
+    assert (meals.policy.permission, meals.policy.risk) == ("mcd:read", "low")
+    assert (calendar.policy.permission, calendar.policy.risk) == ("mcd:read", "low")
+    assert (order.policy.permission, order.policy.risk) == ("mcd:order", "high")
+    assert meals.policy.effect == "read"
+    assert order.policy.effect == "commit"
 
 
 def test_unknown_tool_is_fail_closed() -> None:
@@ -133,8 +135,11 @@ def test_unknown_tool_is_fail_closed() -> None:
     registry, routes, _ = build_registry(discovered)
     tool = registry.get("mcd_mystery_tool", routes["mcd_mystery_tool"])
 
-    assert tool.permission == "mcd:unknown"
-    assert tool.risk == "high"
+    assert tool.policy.permission == "mcd:unknown"
+    assert tool.policy.risk == "high"
+    assert tool.policy.effect == "unknown"
+    # 不可判定副作用的工具不允许自动重试
+    assert tool.policy.max_retries == 0
 
 
 def test_luckin_camel_case_tools_hit_the_policy_table() -> None:
@@ -159,7 +164,7 @@ def test_luckin_camel_case_tools_hit_the_policy_table() -> None:
     def policy(remote: str) -> tuple[str, str]:
         name = f"coffee_{remote}"
         tool = registry.get(name, routes[name])
-        return (tool.permission, tool.risk)
+        return (tool.policy.permission, tool.policy.risk)
 
     assert policy("queryShopList") == ("coffee:read", "low")
     assert policy("searchProductForMcp") == ("coffee:read", "low")
@@ -189,7 +194,7 @@ def test_mcd_kebab_case_tools_hit_the_policy_table() -> None:
     def policy(remote: str) -> tuple[str, str]:
         name = f"mcd_{remote.replace('-', '_')}"
         tool = registry.get(name, routes[name])
-        return (tool.permission, tool.risk)
+        return (tool.policy.permission, tool.policy.risk)
 
     assert policy("query-my-coupons") == ("mcd:coupon", "low")
     assert policy("calculate-price") == ("mcd:read", "low")
@@ -210,7 +215,8 @@ def test_unknown_camel_case_tool_is_classified_by_verb() -> None:
     registry, routes, _ = build_registry(discovered)
     tool = registry.get("coffee_querySomeNewThing", routes["coffee_querySomeNewThing"])
 
-    assert (tool.permission, tool.risk) == ("coffee:read", "low")
+    assert (tool.policy.permission, tool.policy.risk) == ("coffee:read", "low")
+    assert tool.policy.effect == "read"
 
 
 def test_unknown_write_tool_is_classified_as_order() -> None:
@@ -226,7 +232,11 @@ def test_unknown_write_tool_is_classified_as_order() -> None:
     registry, routes, _ = build_registry(discovered)
     tool = registry.get("coffee_submitNewOrder", routes["coffee_submitNewOrder"])
 
-    assert (tool.permission, tool.risk) == ("coffee:order", "high")
+    assert (tool.policy.permission, tool.policy.risk) == ("coffee:order", "high")
+    # 推断不出的写动作按不可逆处理：需要审批与确认，且不自动重试
+    assert tool.policy.effect == "commit"
+    assert tool.policy.needs_confirmation is True
+    assert tool.policy.max_retries == 0
 
 
 def test_build_registry_accepts_tuple_form() -> None:

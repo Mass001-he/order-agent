@@ -13,6 +13,7 @@ from order_agent.runtime.contracts import (
     McpToolOutput,
     StrictModel,
 )
+from order_agent.runtime.policy import ToolPolicy
 from order_agent.runtime.registry import (
     ToolDefinition,
     ToolRegistry,
@@ -34,6 +35,18 @@ async def _handler(
     return {"ok": True, "params": dict(params)}
 
 
+def _policy(**overrides: Any) -> ToolPolicy:
+    """构造一个测试用的 ToolPolicy。"""
+    kwargs: dict[str, Any] = {
+        "effect": "read",
+        "risk": "low",
+        "permission": "menu:read",
+        "timeout_s": 5.0,
+    }
+    kwargs.update(overrides)
+    return ToolPolicy(**kwargs)
+
+
 def _tool(**overrides: Any) -> ToolDefinition:
     """构造一个测试用的 ToolDefinition。"""
     kwargs: dict[str, Any] = {
@@ -43,9 +56,7 @@ def _tool(**overrides: Any) -> ToolDefinition:
         "input_model": MenuQuery,
         "output_model": McpToolOutput,
         "handler": _handler,
-        "permission": "menu:read",
-        "risk": "low",
-        "timeout_s": 5.0,
+        "policy": _policy(),
     }
     kwargs.update(overrides)
     return ToolDefinition(**kwargs)
@@ -76,16 +87,28 @@ def test_same_name_different_version_allowed() -> None:
         {"name": ""},
         {"name": "   "},
         {"version": ""},
-        {"timeout_s": 0},
-        {"timeout_s": -1.0},
     ],
 )
 def test_register_rejects_invalid_definition(overrides: dict[str, Any]) -> None:
-    """name / version 为空或 timeout_s 非正数时抛 ValueError。"""
+    """name / version 为空时抛 ValueError。"""
     registry = ToolRegistry()
 
     with pytest.raises(ValueError):
         registry.register(_tool(**overrides))
+
+
+@pytest.mark.parametrize(
+    "policy_kwargs",
+    [
+        {"timeout_s": 0},
+        {"timeout_s": -1.0},
+        {"max_retries": -1},
+    ],
+)
+def test_policy_rejects_invalid_values(policy_kwargs: dict[str, Any]) -> None:
+    """策略里的超时与重试次数不合法时抛 ValueError。"""
+    with pytest.raises(ValueError):
+        _policy(**policy_kwargs)
 
 
 def test_snapshot_filters_by_routes_and_enabled() -> None:
@@ -169,10 +192,10 @@ def test_tool_definition_schema() -> None:
 
 
 def test_tool_definition_defaults() -> None:
-    """dependencies 默认为空元组，source 默认为 local。"""
+    """policy.dependencies 默认为空元组，source 默认为 local。"""
     tool = _tool()
 
-    assert tool.dependencies == ()
+    assert tool.policy.dependencies == ()
     assert tool.source == "local"
 
 

@@ -6,8 +6,9 @@
 多轮对话：循环内部维护消息历史，上一轮的 user / assistant / tool 消息会带到下一轮，
 否则用户追问时模型已经忘了上一轮查到的信息。
 
-高风险工具：risk=high 的工具必须先拿到批准（approver），没批准就不执行，
-并把拒绝结果当成一条 tool 消息回填给模型，让它自己改口。
+审批与确认：按 ToolPolicy 判定。需要审批凭证的工具必须先拿到一次性审批凭证，
+需要用户确认的工具必须先得到用户点头；没拿到就把拒绝结果当成一条 tool
+消息回填给模型，让它自己改口。
 
 约束：本模块只依赖 OpenAI 兼容的异步客户端（llm.chat.completions.create），
 不直接依赖具体 provider，也不碰 MCP。
@@ -25,8 +26,11 @@ from ..runtime.executor import ToolRuntime
 from ..runtime.registry import ToolDefinition, ToolSnapshot
 from .provider_adapter import parse_tool_calls, to_provider_tool_message
 
-# 高风险工具的批准器：(调用, 工具) -> 是否放行
+# 审批凭证签发方：(调用, 工具) -> 是否放行
 Approver = Callable[[ToolCall, ToolDefinition], bool]
+
+# 用户当场确认方：(调用, 工具) -> 是否确认
+Confirmer = Callable[[ToolCall, ToolDefinition], bool]
 
 # 助手的基础设定：角色、目标与行为准则
 BASE_SYSTEM_PROMPT = """你是「一点就好」的智能点单助手，服务于瑞幸与麦当劳的门店点单场景。
@@ -61,6 +65,7 @@ class AgentLoop:
         max_rounds: int = 10,
         model: str | None = None,
         approver: Approver | None = None,
+        confirmer: Confirmer | None = None,
         snapshot_provider: Callable[[], ToolSnapshot] | None = None,
     ) -> None:
         """初始化循环。
@@ -69,11 +74,14 @@ class AgentLoop:
             llm: OpenAI 兼容的异步客户端，需支持
                 ``await llm.chat.completions.create(...)``。
             snapshot: 本次对话可见的工具快照。
-            runtime: 工具运行时，负责六道闸门与执行。
+            runtime: 工具运行时，负责八道闸门与执行。
             context: 执行上下文（用户、租户、权限）。
             max_rounds: 最多与模型交互多少轮。
             model: 使用的模型名；为 None 时取客户端的 ``model`` 属性。
-            approver: 高风险工具的批准器；为 None 时高风险工具一律不放行。
+            approver: 审批凭证签发方；为 None 时需要审批的工具一律不放行。
+            confirmer: 用户确认方；为 None 时需要确认的工具一律不放行。
+                审批与确认是两条独立通道：前者是系统侧的一次性凭证，
+                后者是用户当场点头。两者都指向"人"时一次交互即可同时满足。
             snapshot_provider: 提供最新工具快照的可调用对象。
                 运行中禁用某个 MCP Server 时它会重建快照，
                 被禁的工具从模型可见范围里消失；为 None 时固定用初始快照。
@@ -88,6 +96,7 @@ class AgentLoop:
         self._context = context
         self._max_rounds = max_rounds
         self._approver = approver
+        self._confirmer = confirmer
         self._messages: list[Any] = []
 
         resolved_model = model or getattr(llm, "model", None)
@@ -180,46 +189,91 @@ class AgentLoop:
         return self._snapshot_provider()
 
     async def _invoke(self, call: ToolCall) -> ToolResultMessage:
-        """执行一次工具调用；高风险工具需要先拿到批准。
+        """执行一次工具调用；按策略取得审批凭证与用户确认。
 
         Args:
             call: 模型发出的工具调用。
 
         Returns:
-            工具执行结果；未获批准时返回带 APPROVAL_REQUIRED 的错误结果。
+            工具执行结果；未获放行时返回带 APPROVAL_REQUIRED 或
+            CONFIRMATION_REQUIRED 的错误结果。
         """
         snapshot = self._current_snapshot()
         tool = snapshot.tools.get(call.name)
         context = self._context
 
-        if (
-            tool is not None
-            and tool.risk == "high"
-            and call.id not in context.approved_call_ids
-        ):
-            approved = False
-            if self._approver is not None:
-                approved = bool(self._approver(call, tool))
-            if not approved:
-                return self._approval_denied(call)
-            # 批准只对这一次调用生效
-            context = replace(
-                context,
-                approved_call_ids=context.approved_call_ids | {call.id},
+        if tool is not None:
+            need_approval = (
+                tool.policy.needs_approval
+                and call.id not in context.approved_call_ids
             )
+            need_confirmation = (
+                tool.policy.needs_confirmation
+                and call.id not in context.confirmed_call_ids
+            )
+            if need_approval or need_confirmation:
+                if not self._grant(call, tool, need_approval, need_confirmation):
+                    return self._denied(call, need_approval)
+                # 放行只对这一次调用生效
+                if need_approval:
+                    context = replace(
+                        context,
+                        approved_call_ids=context.approved_call_ids | {call.id},
+                    )
+                if need_confirmation:
+                    context = replace(
+                        context,
+                        confirmed_call_ids=context.confirmed_call_ids | {call.id},
+                    )
 
         return await self._runtime.invoke(snapshot, call, context)
 
-    def _approval_denied(self, call: ToolCall) -> ToolResultMessage:
-        """构造“未获批准”的工具结果，让模型知道自己该改口。"""
-        message = "高风险操作未获批准，已取消执行"
+    def _grant(
+        self,
+        call: ToolCall,
+        tool: ToolDefinition,
+        need_approval: bool,
+        need_confirmation: bool,
+    ) -> bool:
+        """向审批方或用户取得放行。
+    
+        审批与确认是两条独立通道，但都指向"人"时一次交互即可同时满足：
+        审批凭证签发即代表用户在场并点头。
+    
+        Args:
+            call: 模型发出的工具调用。
+            tool: 工具定义。
+            need_approval: 是否需要审批凭证。
+            need_confirmation: 是否需要用户确认。
+    
+        Returns:
+            True 表示放行。
+        """
+        if need_approval and self._approver is not None:
+            return bool(self._approver(call, tool))
+        if need_confirmation and self._confirmer is not None:
+            return bool(self._confirmer(call, tool))
+        if self._approver is not None:
+            return bool(self._approver(call, tool))
+        if self._confirmer is not None:
+            return bool(self._confirmer(call, tool))
+        return False
+    
+    def _denied(self, call: ToolCall, need_approval: bool) -> ToolResultMessage:
+        """构造"未获放行"的工具结果，让模型知道自己该改口。"""
+        if need_approval:
+            code = "APPROVAL_REQUIRED"
+            message = "操作未获审批凭证，已取消执行"
+        else:
+            code = "CONFIRMATION_REQUIRED"
+            message = "操作未获用户确认，已取消执行"
         return ToolResultMessage(
             tool_call_id=call.id,
             tool_name=call.name,
             content=json.dumps(
-                {"code": "APPROVAL_REQUIRED", "message": message},
+                {"code": code, "message": message},
                 ensure_ascii=False,
             ),
             is_error=True,
-            error=ToolError(code="APPROVAL_REQUIRED", message=message),
+            error=ToolError(code=code, message=message),
         )

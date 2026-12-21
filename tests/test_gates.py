@@ -1,7 +1,7 @@
-"""runtime/executor.py 的六道闸门测试。
+"""runtime/executor.py 的八道闸门测试。
 
-用假 ToolDefinition 与假 handler，逐个触发六道闸门；
-不执行任何真实工具（执行阶段目前是占位）。
+用假 ToolDefinition 与假 handler，逐个触发八道闸门；
+不执行任何真实工具。
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from order_agent.runtime.contracts import (
     ToolResultMessage,
 )
 from order_agent.runtime.executor import ToolRuntime
+from order_agent.runtime.policy import ToolPolicy
 from order_agent.runtime.registry import (
     ToolDefinition,
     ToolRegistry,
@@ -49,6 +50,18 @@ class RecordingHandler:
         return {"ok": True}
 
 
+def _policy(**overrides: Any) -> ToolPolicy:
+    """构造一个测试用的 ToolPolicy。"""
+    kwargs: dict[str, Any] = {
+        "effect": "read",
+        "risk": "low",
+        "permission": "menu:read",
+        "timeout_s": 5.0,
+    }
+    kwargs.update(overrides)
+    return ToolPolicy(**kwargs)
+
+
 def _tool(handler: Any = None, **overrides: Any) -> ToolDefinition:
     """构造一个测试用的 ToolDefinition。"""
     kwargs: dict[str, Any] = {
@@ -58,9 +71,7 @@ def _tool(handler: Any = None, **overrides: Any) -> ToolDefinition:
         "input_model": MenuQuery,
         "output_model": McpToolOutput,
         "handler": handler or RecordingHandler(),
-        "permission": "menu:read",
-        "risk": "low",
-        "timeout_s": 5.0,
+        "policy": _policy(),
     }
     kwargs.update(overrides)
     return ToolDefinition(**kwargs)
@@ -87,6 +98,7 @@ def _call(**overrides: Any) -> ToolCall:
 def _context(
     permissions: frozenset[str] = frozenset({"menu:read"}),
     approved: frozenset[str] = frozenset(),
+    confirmed: frozenset[str] = frozenset(),
 ) -> ExecutionContext:
     """构造一个执行上下文。"""
     return ExecutionContext(
@@ -94,6 +106,7 @@ def _context(
         tenant_id="t-1",
         permissions=permissions,
         approved_call_ids=approved,
+        confirmed_call_ids=confirmed,
     )
 
 
@@ -110,16 +123,18 @@ def _invoke(
 def _assert_error(
     result: ToolResultMessage,
     code: str,
-    retryable: bool,
+    retry_scope: str = "never",
 ) -> None:
-    """断言错误结果的 code / retryable / content。"""
+    """断言错误结果的 code / retry_scope / content。"""
     assert result.is_error is True
     assert result.error is not None
     assert result.error.code == code
-    assert result.error.retryable is retryable
+    assert result.error.retry_scope == retry_scope
+    assert result.error.retryable is (retry_scope != "never")
     assert json.loads(result.content) == {
         "code": code,
         "message": result.error.message,
+        "retry_scope": retry_scope,
     }
 
 
@@ -134,36 +149,58 @@ def test_gate1_tool_not_found() -> None:
         _context(),
     )
 
-    _assert_error(result, "TOOL_NOT_FOUND", retryable=False)
+    _assert_error(result, "TOOL_NOT_FOUND")
     assert result.tool_call_id == "call-1"
     assert result.tool_name == "missing"
 
 
-def test_gate2_tool_disabled() -> None:
-    """闸门 2：工具被关掉 -> TOOL_DISABLED。"""
+def test_gate2_denied_tool_is_blocked() -> None:
+    """闸门 2：工具被策略拉黑 -> TOOL_DENIED。"""
+    tool = _tool(policy=_policy(denied=True))
+    snapshot = _snapshot(tool, {"get_menu": True})
+    runtime = ToolRuntime(enabled={"get_menu": True}, healthy_dependencies=set())
+
+    result = _invoke(runtime, snapshot, _call(), _context())
+
+    _assert_error(result, "TOOL_DENIED")
+
+
+def test_gate2_denied_beats_disabled() -> None:
+    """闸门 2：拉黑优先于禁用，先命中的闸门生效。"""
+    tool = _tool(policy=_policy(denied=True))
+    snapshot = _snapshot(tool, {"get_menu": True})
+    runtime = ToolRuntime(enabled={"get_menu": False}, healthy_dependencies=set())
+
+    result = _invoke(runtime, snapshot, _call(), _context())
+
+    _assert_error(result, "TOOL_DENIED")
+
+
+def test_gate3_tool_disabled() -> None:
+    """闸门 3：工具被关掉 -> TOOL_DISABLED。"""
     tool = _tool()
     snapshot = _snapshot(tool, {"get_menu": True})
     runtime = ToolRuntime(enabled={"get_menu": False}, healthy_dependencies=set())
 
     result = _invoke(runtime, snapshot, _call(), _context())
 
-    _assert_error(result, "TOOL_DISABLED", retryable=False)
+    _assert_error(result, "TOOL_DISABLED")
 
 
-def test_gate3_invalid_argument() -> None:
-    """闸门 3：入参校验失败 -> INVALID_ARGUMENT，details 只记错误条数。"""
+def test_gate4_invalid_argument() -> None:
+    """闸门 4：入参校验失败 -> INVALID_ARGUMENT，details 只记错误条数。"""
     tool = _tool()
     snapshot = _snapshot(tool, {"get_menu": True})
     runtime = ToolRuntime(enabled={"get_menu": True}, healthy_dependencies=set())
 
     result = _invoke(runtime, snapshot, _call(arguments={}), _context())
 
-    _assert_error(result, "INVALID_ARGUMENT", retryable=False)
+    _assert_error(result, "INVALID_ARGUMENT", retry_scope="new_args")
     assert result.details == {"validation_errors": 1}
 
 
-def test_gate4_permission_denied() -> None:
-    """闸门 4：缺少权限 -> PERMISSION_DENIED。"""
+def test_gate5_permission_denied() -> None:
+    """闸门 5：缺少权限 -> PERMISSION_DENIED。"""
     tool = _tool()
     snapshot = _snapshot(tool, {"get_menu": True})
     runtime = ToolRuntime(enabled={"get_menu": True}, healthy_dependencies=set())
@@ -175,23 +212,23 @@ def test_gate4_permission_denied() -> None:
         _context(permissions=frozenset({"order:create"})),
     )
 
-    _assert_error(result, "PERMISSION_DENIED", retryable=False)
+    _assert_error(result, "PERMISSION_DENIED")
 
 
-def test_gate5_approval_required() -> None:
-    """闸门 5：高风险工具未批准 -> APPROVAL_REQUIRED。"""
-    tool = _tool(risk="high")
+def test_gate6_approval_required() -> None:
+    """闸门 6：高风险工具未批准 -> APPROVAL_REQUIRED。"""
+    tool = _tool(policy=_policy(risk="high"))
     snapshot = _snapshot(tool, {"get_menu": True})
     runtime = ToolRuntime(enabled={"get_menu": True}, healthy_dependencies=set())
 
     result = _invoke(runtime, snapshot, _call(), _context())
 
-    _assert_error(result, "APPROVAL_REQUIRED", retryable=False)
+    _assert_error(result, "APPROVAL_REQUIRED")
 
 
-def test_gate5_approved_passes_gate() -> None:
-    """闸门 5：已批准的调用可以进入执行阶段。"""
-    tool = _tool(risk="high")
+def test_gate6_approved_passes_gate() -> None:
+    """闸门 6：已批准的调用可以进入执行阶段。"""
+    tool = _tool(policy=_policy(risk="high"))
     snapshot = _snapshot(tool, {"get_menu": True})
     runtime = ToolRuntime(enabled={"get_menu": True}, healthy_dependencies=set())
 
@@ -207,20 +244,64 @@ def test_gate5_approved_passes_gate() -> None:
     assert json.loads(result.content) == {"ok": True, "data": None}
 
 
-def test_gate6_dependency_unavailable() -> None:
-    """闸门 6：依赖不健康 -> DEPENDENCY_UNAVAILABLE，可重试。"""
-    tool = _tool(dependencies=("menu_server",))
+def test_gate6_write_tool_needs_approval() -> None:
+    """闸门 6：有副作用的写工具即使风险低也要审批。"""
+    tool = _tool(policy=_policy(effect="write"))
     snapshot = _snapshot(tool, {"get_menu": True})
     runtime = ToolRuntime(enabled={"get_menu": True}, healthy_dependencies=set())
 
     result = _invoke(runtime, snapshot, _call(), _context())
 
-    _assert_error(result, "DEPENDENCY_UNAVAILABLE", retryable=True)
+    _assert_error(result, "APPROVAL_REQUIRED")
 
 
-def test_gate6_healthy_dependency_passes_gate() -> None:
-    """闸门 6：依赖健康时进入执行阶段。"""
-    tool = _tool(dependencies=("menu_server",))
+def test_gate7_confirmation_required() -> None:
+    """闸门 7：不可逆工具缺用户确认 -> CONFIRMATION_REQUIRED。"""
+    tool = _tool(policy=_policy(effect="commit", risk="high"))
+    snapshot = _snapshot(tool, {"get_menu": True})
+    runtime = ToolRuntime(enabled={"get_menu": True}, healthy_dependencies=set())
+
+    result = _invoke(
+        runtime,
+        snapshot,
+        _call(),
+        _context(approved=frozenset({"call-1"})),
+    )
+
+    _assert_error(result, "CONFIRMATION_REQUIRED")
+
+
+def test_gate7_confirmed_passes_gate() -> None:
+    """闸门 7：审批与确认都拿到时进入执行阶段。"""
+    tool = _tool(policy=_policy(effect="commit", risk="high"))
+    snapshot = _snapshot(tool, {"get_menu": True})
+    runtime = ToolRuntime(enabled={"get_menu": True}, healthy_dependencies=set())
+
+    result = _invoke(
+        runtime,
+        snapshot,
+        _call(),
+        _context(approved=frozenset({"call-1"}), confirmed=frozenset({"call-1"})),
+    )
+
+    assert result.is_error is False
+    assert result.error is None
+
+
+def test_gate8_dependency_unavailable() -> None:
+    """闸门 8：依赖不健康 -> DEPENDENCY_UNAVAILABLE，等恢复后可重试。"""
+    tool = _tool(policy=_policy(dependencies=("menu_server",)))
+    snapshot = _snapshot(tool, {"get_menu": True})
+    runtime = ToolRuntime(enabled={"get_menu": True}, healthy_dependencies=set())
+
+    result = _invoke(runtime, snapshot, _call(), _context())
+
+    _assert_error(result, "DEPENDENCY_UNAVAILABLE", retry_scope="after_recovery")
+
+
+def test_gate8_healthy_dependency_passes_gate() -> None:
+    """闸门 8：依赖健康时进入执行阶段。"""
+    tool = _tool(policy=_policy(dependencies=("menu_server",)))
     snapshot = _snapshot(tool, {"get_menu": True})
     runtime = ToolRuntime(
         enabled={"get_menu": True},
@@ -246,7 +327,7 @@ def test_enabled_disabled_after_snapshot_is_still_blocked() -> None:
 
     result = _invoke(runtime, snapshot, _call(), _context())
 
-    _assert_error(result, "TOOL_DISABLED", retryable=False)
+    _assert_error(result, "TOOL_DISABLED")
 
 
 def test_gate_blocks_before_handler_is_called() -> None:
@@ -265,7 +346,7 @@ def test_gate_blocks_before_handler_is_called() -> None:
 
 def test_gates_run_in_order() -> None:
     """多个条件同时不满足时，先命中的闸门生效。"""
-    tool = _tool(risk="high", dependencies=("menu_server",))
+    tool = _tool(policy=_policy(risk="high", dependencies=("menu_server",)))
     snapshot = _snapshot(tool, {"get_menu": True})
     runtime = ToolRuntime(enabled={"get_menu": True}, healthy_dependencies=set())
 
@@ -277,4 +358,4 @@ def test_gates_run_in_order() -> None:
         _context(permissions=frozenset()),
     )
 
-    _assert_error(result, "PERMISSION_DENIED", retryable=False)
+    _assert_error(result, "PERMISSION_DENIED")

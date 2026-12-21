@@ -20,6 +20,7 @@ from order_agent.runtime.contracts import (
     UserLocationOutput,
 )
 from order_agent.runtime.executor import ToolRuntime
+from order_agent.runtime.policy import ToolPolicy
 from order_agent.runtime.registry import ToolDefinition, ToolRegistry, ToolSnapshot
 from order_agent.tools.local import build_local_tools
 
@@ -68,6 +69,18 @@ def _invoke(
     return asyncio.run(runtime.invoke(snapshot, call, context))
 
 
+def _policy(**overrides: Any) -> ToolPolicy:
+    """构造一个测试用的 ToolPolicy。"""
+    kwargs: dict[str, Any] = {
+        "effect": "read",
+        "risk": "low",
+        "permission": "profile:read",
+        "timeout_s": 1.0,
+    }
+    kwargs.update(overrides)
+    return ToolPolicy(**kwargs)
+
+
 def _custom_tool(handler: Any, **overrides: Any) -> ToolDefinition:
     """构造一个用于异常路径测试的工具。"""
     kwargs: dict[str, Any] = {
@@ -77,9 +90,7 @@ def _custom_tool(handler: Any, **overrides: Any) -> ToolDefinition:
         "input_model": EmptyInput,
         "output_model": McpToolOutput,
         "handler": handler,
-        "permission": "profile:read",
-        "risk": "low",
-        "timeout_s": 1.0,
+        "policy": _policy(),
     }
     kwargs.update(overrides)
     return ToolDefinition(**kwargs)
@@ -117,7 +128,12 @@ def test_local_get_user_location() -> None:
     assert location.longitude == 116.427
     assert location.latitude == 39.911
 
-    assert result.details == {"version": "1.0.0", "risk": "low", "source": "local"}
+    assert result.details == {
+        "version": "1.0.0",
+        "risk": "low",
+        "effect": "read",
+        "source": "local",
+    }
 
 
 def test_local_get_drink_preference() -> None:
@@ -192,30 +208,39 @@ def test_handler_exception_becomes_execution_failed() -> None:
 
 
 def test_handler_timeout_is_retryable() -> None:
-    """handler 超时 -> TIMEOUT，可重试。"""
+    """handler 超时 -> TIMEOUT，属于同参可重试。"""
 
     async def slow(params: Mapping[str, Any], context: ExecutionContext) -> Any:
         await asyncio.sleep(1.0)
         return {"ok": True}
 
-    result = _invoke_custom(_custom_tool(slow, timeout_s=0.05), _context())
+    result = _invoke_custom(
+        _custom_tool(slow, policy=_policy(timeout_s=0.05)),
+        _context(),
+    )
 
     assert result.error is not None
     assert result.error.code == "TIMEOUT"
+    assert result.error.retry_scope == "same_args"
     assert result.error.retryable is True
 
 
 def test_business_error_keeps_its_code() -> None:
-    """ToolBusinessError 保留自己的 code / message / retryable。"""
+    """ToolBusinessError 保留自己的 code / message / retry_scope。"""
 
     async def refuse(params: Mapping[str, Any], context: ExecutionContext) -> Any:
-        raise ToolBusinessError("OUT_OF_STOCK", "生椰拿铁已售罄", retryable=True)
+        raise ToolBusinessError(
+            "OUT_OF_STOCK",
+            "生椰拿铁已售罄",
+            retry_scope="same_args",
+        )
 
     result = _invoke_custom(_custom_tool(refuse), _context())
 
     assert result.error is not None
     assert result.error.code == "OUT_OF_STOCK"
     assert result.error.message == "生椰拿铁已售罄"
+    assert result.error.retry_scope == "same_args"
     assert result.error.retryable is True
 
 
@@ -243,8 +268,9 @@ def test_local_tools_are_registered_with_expected_metadata() -> None:
 
     assert set(tools) == {"local_get_user_location", "local_get_drink_preference"}
     for tool in tools.values():
-        assert tool.permission == "profile:read"
-        assert tool.risk == "low"
-        assert tool.timeout_s == 1.0
-        assert tool.dependencies == ("local-profile-store",)
+        assert tool.policy.permission == "profile:read"
+        assert tool.policy.risk == "low"
+        assert tool.policy.effect == "read"
+        assert tool.policy.timeout_s == 1.0
+        assert tool.policy.dependencies == ("local-profile-store",)
         assert tool.source == "local"

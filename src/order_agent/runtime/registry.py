@@ -18,6 +18,7 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from .contracts import Handler, InputModel, ToolSchema
+from .policy import ToolPolicy
 
 
 @dataclass(frozen=True)
@@ -32,10 +33,7 @@ class ToolDefinition:
             可以是 pydantic 模型类，也可以是远端 schema 的包装实例。
         output_model: 出参模型类，用于校验处理器的返回值。
         handler: 处理器，async (params, context) -> Mapping。
-        permission: 执行该工具需要的权限标识。
-        risk: 风险等级。
-        timeout_s: 单次执行超时时间（秒）。
-        dependencies: 前置依赖的工具名。
+        policy: 治理策略：权限、风险、审批、超时、重试与前置依赖。
         source: 工具来源，仅用于日志分类。
         server: 所属 MCP Server 名；本地工具为 None。
             运行时按 Server 整台禁用时，靠它把工具归到对应的 Server。
@@ -47,10 +45,7 @@ class ToolDefinition:
     input_model: InputModel | type[InputModel]
     output_model: type[BaseModel]
     handler: Handler
-    permission: str
-    risk: Literal["low", "medium", "high"]
-    timeout_s: float
-    dependencies: tuple[str, ...] = ()
+    policy: ToolPolicy
     source: Literal["local", "mcp"] = "local"
     server: str | None = None
 
@@ -110,11 +105,6 @@ class ToolRegistry:
             raise ValueError("tool name must not be empty")
         if not tool.version.strip():
             raise ValueError("tool version must not be empty")
-        if tool.timeout_s <= 0:
-            raise ValueError(
-                f"tool timeout_s must be positive, got {tool.timeout_s} "
-                f"({tool.name}@{tool.version})"
-            )
 
         key = (tool.name, tool.version)
         if key in self._tools:

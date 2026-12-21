@@ -1,13 +1,18 @@
-"""工具执行运行时：六道闸门。
+"""工具执行运行时：八道闸门 + 有限重试。
 
-一次工具调用必须依次通过六道闸门，任何一道不过就短路返回错误结果：
+一次工具调用必须依次通过八道闸门，任何一道不过就短路返回错误结果：
 
 1. TOOL_NOT_FOUND        工具不在本次快照里
-2. TOOL_DISABLED         工具已被关掉（读实时开关，防 TOCTOU）
-3. INVALID_ARGUMENT      入参不满足契约
-4. PERMISSION_DENIED     缺少所需权限
-5. APPROVAL_REQUIRED     高风险工具未预先批准
-6. DEPENDENCY_UNAVAILABLE 前置依赖不健康
+2. TOOL_DENIED           工具被策略显式拉黑
+3. TOOL_DISABLED         工具已被关掉（读实时开关，防 TOCTOU）
+4. INVALID_ARGUMENT      入参不满足契约
+5. PERMISSION_DENIED     缺少所需权限
+6. APPROVAL_REQUIRED     缺少一次性人工审批凭证
+7. CONFIRMATION_REQUIRED 缺少用户当场确认记录
+8. DEPENDENCY_UNAVAILABLE 前置依赖不健康
+
+通过闸门后进入执行阶段：只有「同参可重试」的错误才重试，
+且要求工具幂等（policy.idempotent）；非幂等的写操作永远只执行一次。
 
 约束：prepare 阶段只有判定与返回，不做执行；本文件不按 source 分支。
 """
@@ -25,6 +30,7 @@ from pydantic import ValidationError
 
 from .contracts import (
     ExecutionContext,
+    RetryScope,
     ToolBusinessError,
     ToolCall,
     ToolError,
@@ -65,7 +71,7 @@ class ToolRuntime:
     def set_tool_enabled(self, name: str, enabled: bool) -> None:
         """运行时开关一个工具。
 
-        闸门 2 读的就是这份实时引用，所以这里一改，下一次调用立刻被拦下。
+        闸门 3 读的就是这份实时引用，所以这里一改，下一次调用立刻被拦下。
 
         Args:
             name: 工具名。
@@ -113,7 +119,7 @@ class ToolRuntime:
         call: ToolCall,
         context: ExecutionContext,
     ) -> ToolDefinition | ToolResultMessage:
-        """六道闸门：全部是判定 + return，无副作用。
+        """八道闸门：全部是判定 + return，无副作用。
 
         Returns:
             全部通过时返回工具定义；被拦截时返回错误结果。
@@ -127,8 +133,18 @@ class ToolRuntime:
                 f"工具不存在: {call.name}",
             )
         tool = snapshot.tools[call.name]
+        policy = tool.policy
 
-        # 闸门 2：开关是否仍然打开（读实时引用，防 TOCTOU）
+        # 闸门 2：策略是否显式拉黑（优先级高于一切）
+        if policy.denied:
+            return self._error(
+                call,
+                tool,
+                "TOOL_DENIED",
+                f"工具被策略拉黑: {tool.name}",
+            )
+
+        # 闸门 3：开关是否仍然打开（读实时引用，防 TOCTOU）
         if not self._enabled.get(tool.name, True):
             return self._error(
                 call,
@@ -137,7 +153,7 @@ class ToolRuntime:
                 f"工具已被禁用: {tool.name}",
             )
 
-        # 闸门 3：入参是否满足契约
+        # 闸门 4：入参是否满足契约
         try:
             validated = tool.input_model.model_validate(call.arguments)
         except ValidationError as exc:
@@ -147,29 +163,39 @@ class ToolRuntime:
                 "INVALID_ARGUMENT",
                 f"工具入参校验失败: {tool.name}",
                 details={"validation_errors": exc.error_count()},
+                retry_scope="new_args",
             )
 
-        # 闸门 4：是否具备所需权限
-        if tool.permission not in context.permissions:
+        # 闸门 5：是否具备所需权限
+        if policy.permission not in context.permissions:
             return self._error(
                 call,
                 tool,
                 "PERMISSION_DENIED",
-                f"缺少权限: {tool.permission}",
+                f"缺少权限: {policy.permission}",
             )
 
-        # 闸门 5：高风险工具必须预先批准
-        if tool.risk == "high" and call.id not in context.approved_call_ids:
+        # 闸门 6：需要审批的工具必须持有一次性人工审批凭证
+        if policy.needs_approval and call.id not in context.approved_call_ids:
             return self._error(
                 call,
                 tool,
                 "APPROVAL_REQUIRED",
-                f"高风险工具需要先获得批准: {tool.name}",
+                f"工具需要人工审批凭证: {tool.name}",
             )
 
-        # 闸门 6：前置依赖是否健康
+        # 闸门 7：需要用户确认的工具必须持有确认记录
+        if policy.needs_confirmation and call.id not in context.confirmed_call_ids:
+            return self._error(
+                call,
+                tool,
+                "CONFIRMATION_REQUIRED",
+                f"工具需要用户确认: {tool.name}",
+            )
+
+        # 闸门 8：前置依赖是否健康
         missing = [
-            dep for dep in tool.dependencies if dep not in self._healthy_dependencies
+            dep for dep in policy.dependencies if dep not in self._healthy_dependencies
         ]
         if missing:
             return self._error(
@@ -178,7 +204,7 @@ class ToolRuntime:
                 "DEPENDENCY_UNAVAILABLE",
                 f"依赖不可用: {', '.join(missing)}",
                 details={"missing_dependencies": missing},
-                retryable=True,
+                retry_scope="after_recovery",
             )
 
         return _Prepared(tool=tool, params=validated.model_dump())
@@ -189,7 +215,51 @@ class ToolRuntime:
         call: ToolCall,
         context: ExecutionContext,
     ) -> ToolResultMessage:
-        """执行阶段：调用 handler，校验出参，产出结果消息。
+        """执行阶段：有限重试循环。
+
+        只有「同参可重试」的错误才重试，且要求工具幂等——
+        非幂等的写操作（effect=write/commit）超时也绝不自动重放。
+
+        Args:
+            prepared: 通过全部闸门后的待执行调用。
+            call: 原始工具调用。
+            context: 执行上下文。
+
+        Returns:
+            成功时 is_error=False 的结果消息；失败时为带错误的结果消息。
+        """
+        policy = prepared.tool.policy
+        result = await self._attempt(prepared, call, context)
+
+        for retry_no in range(policy.max_retries):
+            if not result.is_error:
+                return result
+            error = result.error
+            if error is None or error.retry_scope != "same_args":
+                return result
+            if not policy.retry_eligible:
+                return result
+
+            delay = policy.retry_backoff_s * (2**retry_no)
+            logger.warning(
+                "tool_retry tool=%s call_id=%s attempt=%d delay=%.2fs",
+                prepared.tool.name,
+                call.id,
+                retry_no + 1,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            result = await self._attempt(prepared, call, context)
+
+        return result
+
+    async def _attempt(
+        self,
+        prepared: _Prepared,
+        call: ToolCall,
+        context: ExecutionContext,
+    ) -> ToolResultMessage:
+        """单次执行：调用 handler，校验出参，产出结果消息。
 
         Args:
             prepared: 通过全部闸门后的待执行调用。
@@ -200,19 +270,20 @@ class ToolRuntime:
             成功时 is_error=False 的结果消息；失败时为带错误的结果消息。
         """
         tool = prepared.tool
+        policy = tool.policy
         try:
             raw = await asyncio.wait_for(
                 tool.handler(prepared.params, context),
-                timeout=tool.timeout_s,
+                timeout=policy.timeout_s,
             )
         except ToolBusinessError as exc:
-            # 业务失败：保留原始 code / message / retryable
+            # 业务失败：保留原始 code / message / retry_scope
             return self._error(
                 call,
                 tool,
                 exc.code,
                 exc.message,
-                retryable=exc.retryable,
+                retry_scope=exc.retry_scope,
             )
         except TimeoutError:
             return self._error(
@@ -220,8 +291,12 @@ class ToolRuntime:
                 tool,
                 "TIMEOUT",
                 f"工具执行超时: {tool.name}",
-                retryable=True,
+                retry_scope="same_args",
             )
+        except asyncio.CancelledError:
+            # 取消必须往上传播，不能被当成普通失败吞掉
+            logger.warning("tool_cancelled tool=%s call_id=%s", tool.name, call.id)
+            raise
         except Exception:
             logger.exception(
                 "tool execution failed: tool=%s call_id=%s",
@@ -233,7 +308,6 @@ class ToolRuntime:
                 tool,
                 "EXECUTION_FAILED",
                 f"工具执行失败: {tool.name}",
-                retryable=False,
             )
 
         try:
@@ -253,7 +327,7 @@ class ToolRuntime:
             call.id,
             tool.source,
             tool.version,
-            tool.risk,
+            policy.risk,
         )
         return ToolResultMessage(
             tool_call_id=call.id,
@@ -266,7 +340,8 @@ class ToolRuntime:
             is_error=False,
             details={
                 "version": tool.version,
-                "risk": tool.risk,
+                "risk": policy.risk,
+                "effect": policy.effect,
                 "source": tool.source,
             },
         )
@@ -278,23 +353,32 @@ class ToolRuntime:
         code: str,
         message: str,
         details: dict[str, Any] | None = None,
-        retryable: bool = False,
+        retry_scope: RetryScope = "never",
     ) -> ToolResultMessage:
-        """统一的错误出口：构造错误结果并记录日志。"""
+        """统一的错误出口：构造错误结果并记录日志。
+
+        retry_scope 会写进 content，模型据此决定下一步：
+        换参数重试、等状态恢复，还是直接放弃。
+        """
         logger.warning(
-            "tool gate rejected: tool=%s call_id=%s code=%s",
+            "tool gate rejected: tool=%s call_id=%s code=%s scope=%s",
             tool.name if tool is not None else call.name,
             call.id,
             code,
+            retry_scope,
         )
         return ToolResultMessage(
             tool_call_id=call.id,
             tool_name=call.name,
             content=json.dumps(
-                {"code": code, "message": message},
+                {
+                    "code": code,
+                    "message": message,
+                    "retry_scope": retry_scope,
+                },
                 ensure_ascii=False,
             ),
             is_error=True,
-            error=ToolError(code=code, message=message, retryable=retryable),
+            error=ToolError(code=code, message=message, retry_scope=retry_scope),
             details=details or {},
         )

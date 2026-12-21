@@ -24,6 +24,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
 from .config import ServerSpec
+from .errors import is_internal_cancellation
 from .setup import DiscoveredServer, build_registry
 
 logger = logging.getLogger(__name__)
@@ -33,37 +34,6 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[3] / "mcp.json"
 
 # 连接器签名：(stack, spec) -> 已连接的 Server
 Connector = Callable[[AsyncExitStack, ServerSpec], Any]
-
-# anyio 内部取消的固定前缀（MCP SDK 的 task group 自己取消时用）
-_ANYIO_CANCEL_PREFIX = "Cancelled via cancel scope "
-
-
-def _is_internal_cancellation(exc: BaseException) -> bool:
-    """判断是不是 anyio 内部取消，而不是外层要停掉整个进程。
-
-    MCP SDK 内部用 task group 跑传输层，远端断连时它会先取消自己的 scope，
-    表现出来就是一个 CancelledError（它是 BaseException 的子类，
-    ``except Exception`` 抓不到）。这种取消只说明"这个 Server 挂了"；
-    而用户按 Ctrl+C 引起的外层取消必须原样往上抛。
-
-    Args:
-        exc: 待判断的异常。
-
-    Returns:
-        True 表示这是 anyio 内部取消。
-    """
-    current: BaseException = exc
-    while True:
-        if (
-            current.args
-            and isinstance(current.args[0], str)
-            and current.args[0].startswith(_ANYIO_CANCEL_PREFIX)
-        ):
-            return True
-        if isinstance(current.__context__, asyncio.CancelledError):
-            current = current.__context__
-            continue
-        return False
 
 
 class _QuietAsyncExitStack(AsyncExitStack):
@@ -161,7 +131,7 @@ async def connect_servers(
             except asyncio.CancelledError as exc:
                 # MCP SDK 内部取消：远端断连/超时时表现为 CancelledError，
                 # 只捕 Exception 会漏掉它，一台 Server 抖动就会带崩整个进程
-                if not _is_internal_cancellation(exc):
+                if not is_internal_cancellation(exc):
                     # 外层真的要停（比如 Ctrl+C），原样往上抛
                     raise
                 logger.error("mcp_connect_failed server=%s error=%s", spec.name, exc)

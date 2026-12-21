@@ -2,10 +2,13 @@
 
 基于 MCP 的智能点单助手（开发中）。
 
-当前进度：**第 9 步 —— MCP 接入**。已支持多 provider 配置切换、纯对话模式、运行时数据契约、工具注册表、六道闸门、本地工具、AgentLoop 工具调用链路，以及 MCP Server 的连接与工具装配。
+当前进度：**第 9 步 —— MCP 接入**。已支持多 provider 配置切换、纯对话模式、运行时数据契约、工具注册表、八道闸门、本地工具、AgentLoop 工具调用链路，以及 MCP Server 的连接与工具装配。
 
 交互式的 `order-agent` 现在是完整的 Agent 模式：本地工具与 MCP 工具挂进同一条工具链，模型可以直接调工具；
 高风险操作（下单、支付等）会先向你确认；对话支持多轮上下文。
+
+每个工具都带一份 `ToolPolicy`（副作用分类 / 风险 / 权限 / 超时 / 重试 / 依赖），
+策略决定了它要不要审批、要不要你当场点头、失败后能不能自动重试。
 
 ## 环境准备
 
@@ -45,7 +48,7 @@ order-agent --mcp-only
 
 # ---- 其它 ----
 
-# 列出本次挂载的工具（含权限、风险等级、来源）
+# 列出本次挂载的工具（含权限、风险等级、副作用分类、来源、重试与审批标记）
 order-agent --list-tools
 
 # 权限白名单：只允许这些权限的工具挂载，其余直接摘掉
@@ -125,8 +128,8 @@ MCP_DISABLED_SERVERS=mcd-mcp
 生效时做三件事：
 
 1. 该 Server 的工具从**模型可见范围**里消失（模型不会再去调它）；
-2. 运行时的工具开关同步关掉（万一模型还在调，会被闸门 2 以 `TOOL_DISABLED` 拦下）；
-3. 该 Server 的健康依赖同步摘掉（闸门 6 再兜一层）。
+2. 运行时的工具开关同步关掉（万一模型还在调，会被闸门 3 以 `TOOL_DISABLED` 拦下）；
+3. 该 Server 的健康依赖同步摘掉（闸门 8 再兜一层）。
 
 已建立的 MCP 连接**不会断开**——禁用只影响“能不能调”，不影响“连没连”；
 想重新启用，把这一行改回空即可。
@@ -150,8 +153,18 @@ MCP_DISABLED_SERVERS=mcd-mcp
 2. **白名单**：`--allow-permission` 或 `.env` 里的 `AGENT_PERMISSIONS` 指定允许的权限；
    白名单外的工具直接不进快照（模型看不见，也不会去调必然被拒的工具）。
    注意白名单是**工具级**的；想整个关掉某个 Server，请用上面的 `enabled` 开关。
-3. **运行时闸门**：调用时再校验一次权限；`risk=high` 的工具必须先拿到批准，
-   未批准会回一条 `APPROVAL_REQUIRED` 给模型，让它自己改口。
+3. **运行时闸门**：调用时再校验一次权限、开关、参数、审批凭证与依赖健康，
+   任何一道不过就短路返回错误结果（详见下面“运行时八道闸门”）。
+
+另外还有一个**工具黑名单**（按工具名拉黑），与白名单独立：
+
+```
+# .env
+MCP_DENIED_TOOLS=create-order,draw-lottery
+```
+
+命中的工具不进快照、模型看不见，也不会再被调必然被拒的工具；
+闸门 2 还会在运行时再兜一层（`TOOL_DENIED`），防止被硬塞回快照的工具绕过。
 
 常用权限标识：
 
@@ -176,14 +189,116 @@ AGENT_USER_ID=cust-1001
 已连接 provider=deepseek model=deepseek-chat
 已挂载 50 个工具：coffee_queryShopList, coffee_searchProductForMcp, ...
 已授予权限：coffee:order, coffee:read, mcd:coupon, mcd:order, mcd:profile:write, mcd:read, profile:read
-高风险操作会先向你确认；输入 exit 退出。
+有副作用的操作会先向你确认；输入 exit 退出。
 
 你> 我人在哪个城市？
 助手> 您在北京市朝阳区，我会按您常喝的生椰拿铁大杯来推荐。
 ```
 
+`--list-tools` 会把每个工具的策略一并打出来：
+
+```
+  - coffee_queryShopList  permission=coffee:read risk=low effect=read source=mcp [可重试x1]
+  - coffee_createOrder     permission=coffee:order risk=high effect=commit source=mcp [需审批, 需确认]
+```
+
 调用失败时不会中断对话，会打印 `LLM 调用失败: <原因>` 后继续下一轮；
 工具调用被闸门拦下时，会把错误回填给模型，由它自己改口。
+
+## 工具策略（ToolPolicy）
+
+每个工具都挂一份不可变的 `ToolPolicy`（`runtime/policy.py`），
+它把“怎么被允许、怎么被执行”集中在一处声明：
+
+```python
+ToolPolicy(
+    effect="write",          # 副作用分类：主轴
+    risk="high",             # 风险等级：决定审计侧重
+    permission="coffee:order",
+    denied=False,            # 显式拉黑（优先级高于一切）
+    requires_confirmation=False,
+    requires_approval=False,
+    timeout_s=3.0,
+    max_retries=0,
+    retry_backoff_s=0.5,
+    dependencies=("luckin-mcp",),
+)
+```
+
+### effect 是主轴，其余属性全部派生
+
+幂等性、重试资格、审批门槛、审计级别、并发锁需求**不单独声明**，
+一律从 `effect` 推导——避免 `effect=write` 与 `idempotent=True` 互相矛盾：
+
+| effect | 含义 | 幂等 | 可自动重试 | 需审批 | 需用户确认 |
+| --- | --- | --- | --- | --- | --- |
+| `read` | 只读 | 是 | 是 | 否 | 否 |
+| `idempotent_write` | 覆盖写（改画像、改地址） | 是 | 是 | 否 | 否 |
+| `write` | 新建类副作用（领券、下单草稿） | 否 | 否 | 是 | 否 |
+| `commit` | 不可逆（下单、支付） | 否 | 否 | 是 | 是 |
+| `unknown` | 认不出来（fail-closed） | 否 | 否 | 是 | 是 |
+
+### 审批与确认是两条独立通道
+
+- **审批凭证**（`requires_approval`）：系统侧一次性凭证，在 Runtime 闸门 6 校验；
+- **用户确认**（`requires_confirmation`）：当场点头，在 AgentLoop 层交互，闸门 7 校验。
+
+`risk=high` 只是审批门槛的下限，不再等价于“必须确认”；
+`commit` / `unknown` 这类不可逆动作才额外要求你当场点头。
+两者互不替代：审批过了不代表用户确认了。
+
+## 运行时八道闸门
+
+一次工具调用必须依次通过八道闸门，任何一道不过就短路返回错误结果：
+
+| # | 错误码 | 判定 |
+| --- | --- | --- |
+| 1 | `TOOL_NOT_FOUND` | 工具不在本次快照里 |
+| 2 | `TOOL_DENIED` | 工具被策略显式拉黑 |
+| 3 | `TOOL_DISABLED` | 工具已被关掉（读实时开关，防 TOCTOU） |
+| 4 | `INVALID_ARGUMENT` | 入参不满足契约 |
+| 5 | `PERMISSION_DENIED` | 缺少所需权限 |
+| 6 | `APPROVAL_REQUIRED` | 缺少一次性人工审批凭证 |
+| 7 | `CONFIRMATION_REQUIRED` | 缺少用户当场确认记录 |
+| 8 | `DEPENDENCY_UNAVAILABLE` | 前置依赖不健康 |
+
+## 失败重试
+
+### 重试作用域
+
+每个错误带一个 `retry_scope`，告诉模型（和执行层）下一步该怎么走：
+
+| retry_scope | 含义 | 谁来重试 |
+| --- | --- | --- |
+| `never` | 重试没有意义（参数非法、鉴权失败、业务规则不满足） | 都不重试 |
+| `same_args` | 同参重试可能成功（超时、传输层故障） | 执行层自动重试 |
+| `new_args` | 需要换参数（结果过大、参数校验失败） | 模型换参重来 |
+| `after_recovery` | 等外部恢复（依赖不可用、被限流） | 等依赖/限流恢复后 |
+
+### 有限重试
+
+执行层只在**两个条件同时成立**时自动重试：
+错误的 `retry_scope == "same_args"`，且工具的 `policy.retry_eligible` 为真
+（`max_retries > 0` 且工具幂等）。退避是指数的：`retry_backoff_s * 2^重试次数`。
+
+这意味着**非幂等的写操作永远不会自动重放**——超时也只执行一次，
+绝不出现“超时了又下了一单”的情况。默认值按 effect 给：
+读类 1 次、`write` / `commit` / `unknown` 一律 0 次。
+
+### MCP 错误四层分类
+
+远端 MCP 的故障按性质分四层（`mcp/errors.py`），分层决定了能不能重试：
+
+| 层 | 故障位置 | 典型错误码 | 重试作用域 |
+| --- | --- | --- | --- |
+| transport | 链路（连接、超时、SSE 中断、5xx） | `MCP_TRANSPORT_ERROR` | `same_args` |
+| protocol | 协议交互（响应结构不合约、JSON-RPC 错误） | `MCP_PROTOCOL_ERROR` | `never` |
+| tool | 工具实现（远端工具自己报错） | `MCP_TOOL_ERROR` | `never` |
+| business | 业务规则（缺货、门店打烊） | `LUCKIN_API_ERROR` / `MCD_API_ERROR` | `never` |
+
+鉴权失败（401/403）单独归 `MCP_AUTH_ERROR`，限流归 `MCP_RATE_LIMITED`（`after_recovery`），
+远端内部错误（JSON-RPC `-32603`）归 `MCP_REMOTE_INTERNAL_ERROR`（可同参重试一次）。
+认不出来的异常一律 fail-closed：归 `MCP_PROTOCOL_ERROR`，不重试。
 
 ## 测试
 
@@ -198,7 +313,7 @@ uv run pytest
 ```
 src/order_agent/
 ├── agent/          # Agent 层
-│   ├── loop.py      # BASE_SYSTEM_PROMPT / SCENARIO_HINT / AgentLoop（多轮上下文 + 审批钩子）
+│   ├── loop.py      # BASE_SYSTEM_PROMPT / SCENARIO_HINT / AgentLoop（多轮上下文 + 审批/确认钩子）
 │   ├── prompts.py   # SYSTEM_PROMPT
 │   └── provider_adapter.py # parse_tool_calls / to_provider_tool_message
 ├── llm/            # provider 抽象、OpenAI 兼容实现、工厂
@@ -206,15 +321,17 @@ src/order_agent/
 │   ├── factory.py  # create_llm(settings)
 │   └── provider.py # ChatResponse / OpenAICompatibleProvider
 ├── mcp/            # MCP 接入层
-│   ├── config.py   # ServerSpec / load_server_specs（读 mcp.json）/ 禁用名单解析
+│   ├── config.py   # ServerSpec / load_server_specs（读 mcp.json）/ 禁用名单与黑名单解析
 │   ├── connection.py # connect_servers（连接 + 生命周期托管，原 loop_app.py）
+│   ├── errors.py   # classify_exception：transport / protocol / tool / business 四层分类
 │   ├── handler.py  # make_mcp_handler（远端调用 -> 内部 handler）
 │   ├── normalize.py# provider_tool_name / normalize_mcp_result（结果归一化）
-│   └── setup.py    # JsonSchemaInput / build_registry（远端工具 -> ToolDefinition）
+│   └── setup.py    # JsonSchemaInput / build_registry（远端工具 -> ToolDefinition + ToolPolicy）
 ├── runtime/        # 数据契约与异常（无运行时逻辑）
-│   ├── contracts.py # StrictModel / ToolCall / ToolResultMessage / ExecutionContext / ToolSchema
+│   ├── contracts.py # StrictModel / ToolCall / ToolResultMessage / ExecutionContext / RetryScope
+│   ├── policy.py   # ToolPolicy：effect 主轴 + 派生语义（幂等 / 重试 / 审批 / 审计 / 锁）
 │   ├── registry.py  # ToolDefinition / ToolRegistry / ToolSnapshot
-│   └── executor.py  # ToolRuntime：六道闸门 + 执行阶段
+│   └── executor.py  # ToolRuntime：八道闸门 + 有限重试
 ├── tools/          # 工具实现
 │   └── local.py    # 本地画像工具（build_local_tools）
 ├── config.py       # Settings（pydantic）+ .env 加载

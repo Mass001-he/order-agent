@@ -280,11 +280,18 @@ def _load_specs(
     return apply_disabled_servers(specs, disabled_servers)
 
 
-def _make_approver():
-    """构造交互式的高风险工具批准器。"""
+def _make_gate(label: str):
+    """构造交互式放行器。
 
-    def approve(call: ToolCall, tool: ToolDefinition) -> bool:
-        print(f"\n[高风险操作] {tool.name}（{tool.description or '无描述'}）")
+    Args:
+        label: 提示语里的标签，比如"高风险操作"或"不可逆操作"。
+
+    Returns:
+        (调用, 工具) -> 是否放行 的可调用对象。
+    """
+
+    def gate(call: ToolCall, tool: ToolDefinition) -> bool:
+        print(f"\n[{label}] {tool.name}（{tool.description or '无描述'}）")
         print(f"参数：{json.dumps(call.arguments, ensure_ascii=False, default=str)}")
         try:
             answer = input("确认执行？(y/N) ").strip().lower()
@@ -293,7 +300,17 @@ def _make_approver():
             return False
         return answer in ("y", "yes")
 
-    return approve
+    return gate
+
+
+def _make_approver():
+    """构造交互式的审批凭证签发器。"""
+    return _make_gate("高风险操作")
+
+
+def _make_confirmer():
+    """构造交互式的用户确认器（不可逆操作）。"""
+    return _make_gate("不可逆操作")
 
 
 def _print_banner(settings: Settings, model: str, chain: ToolChain) -> None:
@@ -310,7 +327,7 @@ def _print_banner(settings: Settings, model: str, chain: ToolChain) -> None:
             f"因权限白名单被摘除 {len(chain.grants.denied)} 个工具"
             f"（用 --list-tools 查看完整清单）"
         )
-    print("高风险操作会先向你确认；输入 exit 退出。")
+    print("有副作用的操作会先向你确认；输入 exit 退出。")
 
 
 async def _repl(agent: AgentLoop) -> None:
@@ -390,6 +407,7 @@ async def _agent_session(
                 chain.context,
                 model=model,
                 approver=_make_approver(),
+                confirmer=_make_confirmer(),
                 snapshot_provider=chain.refresh,
             )
             _print_banner(settings, model, chain)
@@ -439,9 +457,19 @@ async def _list_tools(
         print(f"共挂载 {len(chain.tool_names)} 个工具：")
         for name in chain.tool_names:
             tool = chain.snapshot.tools[name]
+            policy = tool.policy
+            flags: list[str] = []
+            if policy.needs_approval:
+                flags.append("需审批")
+            if policy.needs_confirmation:
+                flags.append("需确认")
+            if policy.retry_eligible:
+                flags.append(f"可重试x{policy.max_retries}")
+            suffix = f" [{', '.join(flags)}]" if flags else ""
             print(
-                f"  - {name}  permission={tool.permission} "
-                f"risk={tool.risk} source={tool.source}"
+                f"  - {name}  permission={policy.permission} "
+                f"risk={policy.risk} effect={policy.effect} "
+                f"source={tool.source}{suffix}"
             )
         if chain.grants.denied:
             print(f"\n因权限白名单被摘除 {len(chain.grants.denied)} 个工具：")

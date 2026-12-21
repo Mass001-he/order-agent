@@ -6,9 +6,10 @@
 - 有的直接把业务数据放在 ``data`` 键里，有的把整个响应体当数据。
 
 本模块按固定顺序把这些差异抹平，**顺序不可调整**：
-1. 远端自己标记的失败（is_error）
-2. 取业务负载（structured_content / content 文本）
-3. 业务码判定
+1. 取业务负载（structured_content / content 文本）
+2. 业务码判定（**必须先于 is_error**：远端常把"缺货"包在 is_error 里，
+   先判 is_error 会把业务错误误归成工具层错误）
+3. 远端自己标记的失败（is_error）
 4. 只保留 data
 5. 体积闸门
 6. 产出统一结构
@@ -139,23 +140,25 @@ def normalize_mcp_result(spec: ServerSpec, result: Any) -> dict[str, Any]:
         ``{"ok": True, "data": 业务数据}``。
 
     Raises:
-        ToolBusinessError: 远端标记失败、业务码判定失败，或结果体积超限。
+        ToolBusinessError: 业务码判定失败（业务层）、远端标记失败（工具层），
+            或结果体积超限（本地体积闸门）。
     """
-    # 1) 远端自己标记的失败
+    # 1) 取业务负载
+    payload = _extract_payload(result)
+
+    # 2) 业务码判定：必须先于 is_error
+    failure = _business_failure(spec.api, payload)
+    if failure is not None:
+        error_code, message = failure
+        raise ToolBusinessError(error_code, message, retry_scope="never")
+
+    # 3) 远端自己标记的失败（工具层）
     if bool(getattr(result, "is_error", False)):
         raise ToolBusinessError(
             "MCP_TOOL_ERROR",
             _result_text(result)[: spec.max_chars],
+            retry_scope="never",
         )
-
-    # 2) 取业务负载
-    payload = _extract_payload(result)
-
-    # 3) 业务码判定
-    failure = _business_failure(spec.api, payload)
-    if failure is not None:
-        error_code, message = failure
-        raise ToolBusinessError(error_code, message)
 
     # 4) 成功且带 data 键时只保留 data
     if isinstance(payload, Mapping) and "data" in payload:
@@ -167,7 +170,7 @@ def normalize_mcp_result(spec: ServerSpec, result: Any) -> dict[str, Any]:
         raise ToolBusinessError(
             "RESULT_TOO_LARGE",
             f"结果体积 {size} 字符超过上限 {spec.max_chars}，请缩小查询范围。",
-            retryable=True,
+            retry_scope="new_args",
         )
 
     # 6) 统一结构

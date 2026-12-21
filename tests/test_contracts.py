@@ -97,17 +97,19 @@ def test_execution_context_defaults() -> None:
 
 
 def test_tool_business_error_fields() -> None:
-    """ToolBusinessError 保存 code / message / retryable。"""
+    """ToolBusinessError 保存 code / message / retry_scope。"""
     error = ToolBusinessError("OUT_OF_STOCK", "冰美式售罄")
 
     assert isinstance(error, Exception)
     assert error.code == "OUT_OF_STOCK"
     assert error.message == "冰美式售罄"
+    assert error.retry_scope == "never"
     assert error.retryable is False
     assert str(error) == "冰美式售罄"
 
-    retryable = ToolBusinessError("TIMEOUT", "门店响应超时", retryable=True)
+    retryable = ToolBusinessError("TIMEOUT", "门店响应超时", retry_scope="same_args")
     assert retryable.retryable is True
+    assert retryable.retry_scope == "same_args"
 
 
 def test_argument_validation_error_is_value_error() -> None:

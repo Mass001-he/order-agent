@@ -10,8 +10,11 @@ MCP 连接的生命周期由 :func:`toolchain_session` 托管：
 
 运行中禁用某个 MCP Server：:meth:`ToolChain.refresh` 会重新读 .env 里的
 ``MCP_DISABLED_SERVERS``，把该 Server 的工具从快照里摘掉（模型看不见了），
-同时关掉运行时的开关（万一模型还在调，也会被闸门 2 拦下）。
+同时关掉运行时的开关（万一模型还在调，也会被闸门 3 拦下）。
 已有连接不会断开——禁用只影响"能不能调"，不影响"连没连"。
+
+策略拉黑（``MCP_DENIED_TOOLS``）：按工具名拉黑，命中的工具不进快照、
+也不授予权限；运行时还有一道闸门 2 兜底。
 """
 
 from __future__ import annotations
@@ -19,12 +22,12 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .mcp.config import ServerSpec, read_disabled_servers
+from .mcp.config import ServerSpec, read_denied_tools, read_disabled_servers
 from .mcp.connection import Connector, connect_servers
-from .mcp.setup import DiscoveredServer, build_registry
+from .mcp.setup import DiscoveredServer, build_registry, normalize_tool_name
 from .permissions import PermissionGrant, resolve_grants
 from .runtime.contracts import ExecutionContext
 from .runtime.executor import ToolRuntime
@@ -57,7 +60,7 @@ class ToolChain:
 
     Attributes:
         snapshot: 本次可见的工具快照（模型只看得到这里的工具）。
-        runtime: 工具运行时，负责六道闸门与执行。
+        runtime: 工具运行时，负责八道闸门与执行。
         context: 执行上下文（用户、租户、已授予权限）。
         grants: 权限授予结果。
         healthy_dependencies: 当前健康的前置依赖名集合。
@@ -96,7 +99,7 @@ class ToolChain:
 
         运行中改了 .env 里的 ``MCP_DISABLED_SERVERS`` 后，由 AgentLoop 每轮调一次：
         名单变了就把对应 Server 的工具从快照里摘掉（模型看不见了），
-        同时关掉运行时的开关（万一模型还在调，也会被闸门 2 拦下）。
+        同时关掉运行时的开关（万一模型还在调，也会被闸门 3 拦下）。
         已有连接不重连。
 
         Returns:
@@ -140,7 +143,7 @@ class ToolChain:
             is_disabled = server is not None and server in disabled
             self.runtime.set_tool_enabled(name, not is_disabled)
 
-        # 2) 健康依赖：被禁 Server 的依赖同时摘掉（闸门 6 也会拦）
+        # 2) 健康依赖：被禁 Server 的依赖同时摘掉（闸门 8 也会拦）
         current = {
             dependency
             for server, dependency in self.server_dependencies.items()
@@ -163,12 +166,29 @@ class ToolChain:
         )
 
 
+def _is_denied_name(name: str, denied_tools: frozenset[str]) -> bool:
+    """判断工具名是否在黑名单里（命名风格不敏感）。
+
+    Args:
+        name: 工具名（provider 侧的名字）。
+        denied_tools: 被拉黑的工具名集合。
+
+    Returns:
+        True 表示这个工具被策略拉黑。
+    """
+    if not denied_tools:
+        return False
+    target = normalize_tool_name(name)
+    return any(normalize_tool_name(item) == target for item in denied_tools)
+
+
 def build_toolchain(
     discovered: Sequence[DiscoveredServer] = (),
     *,
     include_local: bool = True,
     allowlist: frozenset[str] | None = None,
     disabled_servers: frozenset[str] = frozenset(),
+    denied_tools: frozenset[str] = frozenset(),
     user_id: str = DEFAULT_USER_ID,
     tenant_id: str = DEFAULT_TENANT_ID,
     env_path: Path | None = None,
@@ -180,6 +200,7 @@ def build_toolchain(
         include_local: 是否挂载本地画像工具。
         allowlist: 权限白名单；None 表示按已挂载工具的声明全量授予。
         disabled_servers: 启动时就被禁用的 MCP Server 名。
+        denied_tools: 被策略拉黑的工具名；命中的工具不进快照、不授予权限。
         user_id: 会话用户标识。
         tenant_id: 会话租户标识。
         env_path: .env 文件位置；用于运行时轮询禁用名单。
@@ -194,7 +215,10 @@ def build_toolchain(
     server_dependencies: dict[str, str] = {}
 
     if discovered:
-        mcp_registry, mcp_routes, mcp_healthy = build_registry(discovered)
+        mcp_registry, mcp_routes, mcp_healthy = build_registry(
+            discovered,
+            denied_tools=denied_tools,
+        )
         registry = mcp_registry
         routes.update(mcp_routes)
         healthy.update(mcp_healthy)
@@ -210,10 +234,22 @@ def build_toolchain(
             if tool.name in routes:
                 logger.warning("工具名冲突，跳过本地工具: %s", tool.name)
                 continue
+            if _is_denied_name(tool.name, denied_tools):
+                # 拉黑的本地工具照样注册，但策略上标成不可调用
+                tool = replace(tool, policy=replace(tool.policy, denied=True))
             registry.register(tool)
             routes[tool.name] = tool.version
             healthy.add(LOCAL_DEPENDENCY)
             candidates.append(tool)
+
+    # 被策略拉黑的工具直接摘掉：模型看不见它们，也不会再去调必然被拒的工具
+    denied_names = {tool.name for tool in candidates if tool.policy.denied}
+    if denied_names:
+        logger.info("toolchain_drop_denied tools=%s", ",".join(sorted(denied_names)))
+        routes = {
+            name: version for name, version in routes.items() if name not in denied_names
+        }
+        candidates = [tool for tool in candidates if tool.name not in denied_names]
 
     grants = resolve_grants(candidates, allowlist)
     mounted = set(grants.mounted_names)
@@ -260,6 +296,7 @@ async def toolchain_session(
     include_mcp: bool = True,
     allowlist: frozenset[str] | None = None,
     disabled_servers: frozenset[str] = frozenset(),
+    denied_tools: frozenset[str] | None = None,
     user_id: str = DEFAULT_USER_ID,
     tenant_id: str = DEFAULT_TENANT_ID,
     degrade_on_mcp_failure: bool = True,
@@ -275,6 +312,7 @@ async def toolchain_session(
         include_mcp: 是否连接 MCP Server。
         allowlist: 权限白名单；None 表示不限制。
         disabled_servers: 启动时就被禁用的 MCP Server 名。
+        denied_tools: 被策略拉黑的工具名；None 表示从 .env 里读。
         user_id: 会话用户标识。
         tenant_id: 会话租户标识。
         degrade_on_mcp_failure: MCP 全挂时是否降级为"只用本地工具"继续跑。
@@ -290,6 +328,8 @@ async def toolchain_session(
     """
     notice: Callable[[str], None] = on_notice or (lambda _message: None)
     servers: list[DiscoveredServer] = []
+    if denied_tools is None:
+        denied_tools = read_denied_tools(env_path)
 
     async with AsyncExitStack() as stack:
         if include_mcp and specs:
@@ -311,6 +351,7 @@ async def toolchain_session(
             include_local=include_local,
             allowlist=allowlist,
             disabled_servers=disabled_servers,
+            denied_tools=denied_tools,
             user_id=user_id,
             tenant_id=tenant_id,
             env_path=env_path,

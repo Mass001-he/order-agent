@@ -25,6 +25,7 @@ from order_agent.runtime.contracts import (
     UserLocationOutput,
 )
 from order_agent.runtime.executor import ToolRuntime
+from order_agent.runtime.policy import ToolPolicy
 from order_agent.runtime.registry import ToolDefinition, ToolRegistry
 from order_agent.tools.local import build_local_tools, get_user_location
 
@@ -171,10 +172,37 @@ def _high_risk_snapshot():
         input_model=EmptyInput,
         output_model=UserLocationOutput,
         handler=get_user_location,
-        permission="profile:read",
-        risk="high",
-        timeout_s=1.0,
-        dependencies=("local-profile-store",),
+        policy=ToolPolicy(
+            effect="read",
+            risk="high",
+            permission="profile:read",
+            timeout_s=1.0,
+            dependencies=("local-profile-store",),
+        ),
+        source="local",
+    )
+    registry.register(tool)
+    routes = {tool.name: tool.version}
+    return registry.snapshot(routes, {tool.name: True})
+
+
+def _irreversible_snapshot():
+    """构造一个只挂不可逆工具的快照。"""
+    registry = ToolRegistry()
+    tool = ToolDefinition(
+        name="local_commit",
+        version="1.0.0",
+        description="不可逆操作",
+        input_model=EmptyInput,
+        output_model=UserLocationOutput,
+        handler=get_user_location,
+        policy=ToolPolicy(
+            effect="commit",
+            risk="high",
+            permission="profile:read",
+            timeout_s=1.0,
+            dependencies=("local-profile-store",),
+        ),
         source="local",
     )
     registry.register(tool)
@@ -437,6 +465,89 @@ def test_high_risk_tool_denied_when_approver_refuses() -> None:
     )
 
     _run(agent, "执行高风险操作")
+
+    tool_messages = [
+        m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
+    ]
+    payload = json.loads(tool_messages[0]["content"])
+    assert payload["code"] == "APPROVAL_REQUIRED"
+
+
+def test_irreversible_tool_is_denied_without_confirmer() -> None:
+    """不可逆工具没有放行方时不执行，只回一条拒绝结果。"""
+    llm = FakeLLM(
+        [
+            _tool_response("call-c", "local_commit", "{}"),
+            _text_response("好的，已取消。"),
+        ]
+    )
+    agent = AgentLoop(
+        llm,
+        _irreversible_snapshot(),
+        _local_runtime(),
+        _context(),
+    )
+
+    answer = _run(agent, "执行不可逆操作")
+
+    assert answer == "好的，已取消。"
+    tool_messages = [
+        m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
+    ]
+    payload = json.loads(tool_messages[0]["content"])
+    assert payload["code"] == "APPROVAL_REQUIRED"
+
+
+def test_irreversible_tool_executes_after_confirmation() -> None:
+    """确认之后不可逆工具才会真正执行。"""
+    llm = FakeLLM(
+        [
+            _tool_response("call-c", "local_commit", "{}"),
+            _text_response("已完成。"),
+        ]
+    )
+    confirmations: list[tuple[str, str]] = []
+
+    def confirmer(call: Any, tool: ToolDefinition) -> bool:
+        confirmations.append((call.id, tool.name))
+        return True
+
+    agent = AgentLoop(
+        llm,
+        _irreversible_snapshot(),
+        _local_runtime(),
+        _context(),
+        confirmer=confirmer,
+    )
+
+    answer = _run(agent, "执行不可逆操作")
+
+    assert answer == "已完成。"
+    assert confirmations == [("call-c", "local_commit")]
+    tool_messages = [
+        m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
+    ]
+    payload = json.loads(tool_messages[0]["content"])
+    assert payload["city"] == "北京"
+
+
+def test_irreversible_tool_denied_when_confirmer_refuses() -> None:
+    """确认器拒绝时同样不执行。"""
+    llm = FakeLLM(
+        [
+            _tool_response("call-c", "local_commit", "{}"),
+            _text_response("已取消。"),
+        ]
+    )
+    agent = AgentLoop(
+        llm,
+        _irreversible_snapshot(),
+        _local_runtime(),
+        _context(),
+        confirmer=lambda call, tool: False,
+    )
+
+    _run(agent, "执行不可逆操作")
 
     tool_messages = [
         m for m in llm.requests[1]["messages"] if m.get("role") == "tool"

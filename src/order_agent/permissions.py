@@ -77,16 +77,16 @@ def resolve_grants(
     candidates = tuple(tools)
 
     if allowlist is None:
-        permissions = frozenset(tool.permission for tool in candidates)
+        permissions = frozenset(tool.policy.permission for tool in candidates)
         return PermissionGrant(
             permissions=permissions,
             mounted=candidates,
             denied=(),
         )
 
-    mounted = tuple(tool for tool in candidates if tool.permission in allowlist)
-    denied = tuple(tool for tool in candidates if tool.permission not in allowlist)
-    permissions = frozenset(tool.permission for tool in mounted)
+    mounted = tuple(tool for tool in candidates if tool.policy.permission in allowlist)
+    denied = tuple(tool for tool in candidates if tool.policy.permission not in allowlist)
+    permissions = frozenset(tool.policy.permission for tool in mounted)
     return PermissionGrant(
         permissions=permissions,
         mounted=mounted,

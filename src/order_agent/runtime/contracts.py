@@ -27,6 +27,15 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+# 重试作用域：这个错误该由谁、怎么重试
+#
+# - never：不可重试，直接拒绝并回填给模型或用户
+# - same_args：同参重试，瞬时技术故障，由执行层做有限重试
+# - new_args：必须换参数，由模型改参后重发
+# - after_recovery：等状态恢复（依赖回连、限流窗口过去）后再试
+RetryScope = Literal["never", "same_args", "new_args", "after_recovery"]
+
+
 class EmptyInput(StrictModel):
     """无入参工具的空输入模型。"""
 
@@ -66,11 +75,22 @@ class ToolCall(StrictModel):
 
 
 class ToolError(StrictModel):
-    """工具失败的结构化描述。"""
+    """工具失败的结构化描述。
+
+    Attributes:
+        code: 机器可读的错误码。
+        message: 面向用户/模型的可读描述。
+        retry_scope: 重试作用域，决定这个错误该不该再试、谁来重试。
+    """
 
     code: str
     message: str
-    retryable: bool = False
+    retry_scope: RetryScope = "never"
+
+    @property
+    def retryable(self) -> bool:
+        """是否值得再试一次（派生，不存储）。"""
+        return self.retry_scope != "never"
 
 
 class ToolResultMessage(StrictModel):
@@ -98,14 +118,25 @@ class ToolBusinessError(Exception):
     Attributes:
         code: 机器可读的错误码。
         message: 面向用户/模型的可读描述。
-        retryable: 是否值得重试。
+        retry_scope: 重试作用域，默认不重试。
     """
 
-    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        retry_scope: RetryScope = "never",
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
-        self.retryable = retryable
+        self.retry_scope = retry_scope
+
+    @property
+    def retryable(self) -> bool:
+        """是否值得再试一次（派生，不存储）。"""
+        return self.retry_scope != "never"
 
 
 @dataclass(frozen=True)
@@ -113,12 +144,20 @@ class ExecutionContext:
     """一次执行链路的上下文。
 
     冻结为不可变对象，避免运行中被意外篡改（用户身份、权限、已授权调用）。
+
+    Attributes:
+        user_id: 会话用户标识。
+        tenant_id: 会话租户标识。
+        permissions: 本次授予的权限标识集合。
+        approved_call_ids: 已获一次性人工审批凭证的调用 ID。
+        confirmed_call_ids: 已获用户当场确认的调用 ID。
     """
 
     user_id: str
     tenant_id: str
     permissions: frozenset[str]
     approved_call_ids: frozenset[str] = frozenset()
+    confirmed_call_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

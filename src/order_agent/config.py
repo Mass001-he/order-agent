@@ -114,6 +114,8 @@ class Settings(BaseModel):
     mcd_token: str | None = None
     # 被禁用的 MCP Server 名单（逗号分隔的 server 名），可额外禁用 mcp.json 里启用的 Server
     mcp_disabled_servers: str | None = None
+    # 被策略拉黑的工具名单（逗号分隔的工具名），命中的工具不进快照、不可调用
+    mcp_denied_tools: str | None = None
 
     # ---- Agent 会话 ----
     # 权限白名单（逗号分隔）；留空表示按已挂载工具的声明全量授予

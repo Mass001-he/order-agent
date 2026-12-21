@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from typing import Any
 
 from ..runtime.contracts import ExecutionContext, Handler, ToolBusinessError
 from .config import ServerSpec
+from .errors import classify_exception, is_internal_cancellation
 from .normalize import normalize_mcp_result
 
 
@@ -33,15 +35,28 @@ def make_mcp_handler(client: Any, spec: ServerSpec, remote_name: str) -> Handler
         """调用远端工具并归一化结果。"""
         try:
             result = await client.call_tool(remote_name, dict(params))
-        except Exception as exc:
-            # 传输层失败（网络、鉴权、远端 5xx…）：可重试
+        except asyncio.CancelledError as exc:
+            # MCP SDK 内部取消：远端断连表现为 CancelledError（BaseException 的
+            # 子类，except Exception 抓不到）。内部取消按传输层故障处理，
+            # 外层取消（Ctrl+C）原样往上抛。
+            if not is_internal_cancellation(exc):
+                raise
+            code, retry_scope = classify_exception(exc)
             raise ToolBusinessError(
-                "MCP_TRANSPORT_ERROR",
+                code,
                 f"远端 MCP 调用失败（{spec.name}）: {exc}",
-                retryable=True,
+                retry_scope=retry_scope,
+            ) from exc
+        except Exception as exc:
+            # 异常按四层分类：传输层可重试，协议层直接拒绝
+            code, retry_scope = classify_exception(exc)
+            raise ToolBusinessError(
+                code,
+                f"远端 MCP 调用失败（{spec.name}）: {exc}",
+                retry_scope=retry_scope,
             ) from exc
 
-        # 业务失败由 normalize 自己抛，不在这里包成传输错误
+        # 工具层与业务层失败由 normalize 自己抛，不在这里包成传输错误
         return normalize_mcp_result(spec, result)
 
     return handler

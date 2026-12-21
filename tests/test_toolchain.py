@@ -107,6 +107,30 @@ def test_mcp_only_chain_has_no_local_tools() -> None:
     assert "profile:read" not in chain.permissions
 
 
+def test_denied_tools_are_dropped_from_snapshot() -> None:
+    """被策略拉黑的工具不进快照，也不授予权限。"""
+    chain = build_toolchain(
+        make_discovered("query-meals", "create-order"),
+        include_local=True,
+        denied_tools=frozenset({"create-order"}),
+    )
+
+    assert "mcd_create_order" not in chain.tool_names
+    assert "mcd_query_meals" in chain.tool_names
+    assert "mcd:order" not in chain.permissions
+
+
+def test_denied_local_tools_are_dropped() -> None:
+    """本地工具也能按名字拉黑。"""
+    chain = build_toolchain(
+        include_local=True,
+        denied_tools=frozenset({"local_get_drink_preference"}),
+    )
+
+    assert "local_get_drink_preference" not in chain.tool_names
+    assert "local_get_user_location" in chain.tool_names
+
+
 def test_allowlist_removes_tools_from_snapshot() -> None:
     """白名单外的工具不进快照，模型也看不见它们。"""
     chain = build_toolchain(

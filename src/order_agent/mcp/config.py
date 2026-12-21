@@ -316,3 +316,42 @@ def read_disabled_servers(path: str | Path | None) -> frozenset[str]:
             if raw is not None:
                 return parse_disabled_servers(raw)
     return parse_disabled_servers(os.getenv("MCP_DISABLED_SERVERS"))
+
+
+def parse_denied_tools(raw: str | None) -> frozenset[str]:
+    """把环境变量里的工具黑名单解析成工具名集合。
+
+    黑名单是"按工具名拉黑"：命中的工具仍然注册，
+    但策略上标成不可调用，运行时的闸门会直接拦下。
+
+    Args:
+        raw: 逗号分隔的工具名；为空或 None 表示不拉黑任何工具。
+
+    Returns:
+        工具名集合（保持原样，匹配时再归一化）。
+    """
+    if not raw:
+        return frozenset()
+    items = [item.strip() for item in raw.split(",")]
+    return frozenset(item for item in items if item)
+
+
+def read_denied_tools(path: str | Path | None) -> frozenset[str]:
+    """从 .env 文件里读工具黑名单。
+
+    与禁用名单同口径：文件里写了这一项时以文件为准（哪怕是空值），
+    文件里没有这一项时才回退到进程的环境变量。
+
+    Args:
+        path: .env 文件路径；None 表示只读进程的环境变量。
+
+    Returns:
+        被拉黑的工具名集合。
+    """
+    if path is not None:
+        target = Path(path)
+        if target.is_file():
+            raw = dotenv_values(target).get("MCP_DENIED_TOOLS")
+            if raw is not None:
+                return parse_denied_tools(raw)
+    return parse_denied_tools(os.getenv("MCP_DENIED_TOOLS"))

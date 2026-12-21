@@ -17,9 +17,10 @@ from ..runtime.contracts import (
     ExecutionContext,
     UserLocationOutput,
 )
+from ..runtime.policy import ToolPolicy
 from ..runtime.registry import ToolDefinition
 
-# 本地画像库的依赖名：运行时闸门 6 用它判断本地工具的前置依赖是否健康
+# 本地画像库的依赖名：运行时闸门 8 用它判断本地工具的前置依赖是否健康
 LOCAL_DEPENDENCY = "local-profile-store"
 
 # 本地画像表：user_id -> 画像字段
@@ -122,10 +123,14 @@ def build_local_tools() -> tuple[ToolDefinition, ...]:
             input_model=EmptyInput,
             output_model=UserLocationOutput,
             handler=get_user_location,
-            permission="profile:read",
-            risk="low",
-            timeout_s=1.0,
-            dependencies=(LOCAL_DEPENDENCY,),
+            policy=ToolPolicy(
+                effect="read",
+                risk="low",
+                permission="profile:read",
+                timeout_s=1.0,
+                max_retries=1,
+                dependencies=(LOCAL_DEPENDENCY,),
+            ),
             source="local",
         ),
         ToolDefinition(
@@ -135,10 +140,14 @@ def build_local_tools() -> tuple[ToolDefinition, ...]:
             input_model=EmptyInput,
             output_model=DrinkPreferenceOutput,
             handler=get_drink_preference,
-            permission="profile:read",
-            risk="low",
-            timeout_s=1.0,
-            dependencies=(LOCAL_DEPENDENCY,),
+            policy=ToolPolicy(
+                effect="read",
+                risk="low",
+                permission="profile:read",
+                timeout_s=1.0,
+                max_retries=1,
+                dependencies=(LOCAL_DEPENDENCY,),
+            ),
             source="local",
         ),
     )
