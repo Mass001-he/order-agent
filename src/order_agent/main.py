@@ -26,8 +26,6 @@ import sys
 import time
 from typing import Any
 
-from openai import APIError, AsyncOpenAI
-
 from .agent.loop import AgentLoop
 from .agent.prompts import SYSTEM_PROMPT
 from .config import (
@@ -37,7 +35,7 @@ from .config import (
     active_env_file,
     get_settings,
 )
-from .llm import LLMError, create_llm
+from .llm import LLMError, Message, create_llm
 from .mcp.config import (
     ServerSpec,
     apply_disabled_servers,
@@ -181,7 +179,7 @@ def _notice(message: str) -> None:
     print(f"[提示] {message}")
 
 
-def _check(settings: Settings, ping: bool = False) -> None:
+def _check(settings: Settings) -> None:
     """打印当前 LLM provider 的配置状态；失败也不阻塞进程。"""
     try:
         _, base_url, model = settings.resolve_llm()
@@ -194,11 +192,8 @@ def _check(settings: Settings, ping: bool = False) -> None:
         f"(model: {model}, base_url: {base_url})"
     )
 
-    if ping:
-        _ping(settings)
 
-
-def _ping(settings: Settings) -> None:
+async def _ping(settings: Settings) -> None:
     """发一条真实请求，验证 LLM 是否真的可用。"""
     try:
         llm = create_llm(settings)
@@ -208,24 +203,24 @@ def _ping(settings: Settings) -> None:
 
     start = time.perf_counter()
     try:
-        resp = llm.chat([{"role": "user", "content": "ping"}])
+        resp = await llm.complete([{"role": "user", "content": "ping"}])
     except LLMError as exc:
         print(f"LLM ping: FAILED: {exc}")
         return
     finally:
-        llm.close()
+        await llm.aclose()
 
     latency_ms = (time.perf_counter() - start) * 1000
-    if not resp.content.strip():
+    if not resp.content or not resp.content.strip():
         print("LLM ping: FAILED: 返回内容为空")
         return
     print(f"LLM ping: ok (latency {latency_ms:.0f}ms)")
 
 
-def _chat(settings: Settings) -> None:
+async def _chat(settings: Settings) -> None:
     """纯对话模式：不接工具，直接与 LLM 多轮对话。"""
     llm = create_llm(settings)
-    history: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    history: list[Message] = [{"role": "system", "content": SYSTEM_PROMPT}]
 
     print(f"已连接 provider={settings.provider} model={llm.model}，输入 exit 退出。")
     try:
@@ -243,16 +238,16 @@ def _chat(settings: Settings) -> None:
 
             messages = history + [{"role": "user", "content": user_input}]
             try:
-                resp = llm.chat(messages)
+                resp = await llm.complete(messages)
             except LLMError as exc:
                 print(f"LLM 调用失败: {exc}")
                 continue
 
-            print(f"助手> {resp.content}")
+            print(f"助手> {resp.content or ''}")
             history.append({"role": "user", "content": user_input})
-            history.append({"role": "assistant", "content": resp.content})
+            history.append({"role": "assistant", "content": resp.content or ""})
     finally:
-        llm.close()
+        await llm.aclose()
 
     print("bye")
 
@@ -349,7 +344,7 @@ async def _repl(agent: AgentLoop) -> None:
         except (EOFError, KeyboardInterrupt):
             print()
             break
-        except APIError as exc:
+        except LLMError as exc:
             print(f"LLM 调用失败: {exc}")
             continue
         except RuntimeError as exc:
@@ -370,7 +365,7 @@ async def _agent_session(
     mcp_config_path: str,
 ) -> None:
     """Agent 模式：挂载工具链并进入交互对话。"""
-    api_key, base_url, model = settings.resolve_llm()
+    _, _, model = settings.resolve_llm()
 
     specs: tuple[ServerSpec, ...] = ()
     if include_mcp:
@@ -382,8 +377,8 @@ async def _agent_session(
                 return
             _notice(f"{exc}（本次降级为只用本地工具）")
 
-    # max_retries=0：工具调用场景不做隐式重试，避免同一笔调用被重复执行
-    llm = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+    # 全项目只经由 llm/ 层访问模型，不在这里直接碰厂商 SDK
+    llm = create_llm(settings)
     try:
         async with toolchain_session(
             specs,
@@ -413,7 +408,7 @@ async def _agent_session(
             _print_banner(settings, model, chain)
             await _repl(agent)
     finally:
-        await llm.close()
+        await llm.aclose()
 
     print("bye")
 
@@ -500,7 +495,9 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.check:
-        _check(settings, ping=args.ping)
+        _check(settings)
+        if args.ping:
+            asyncio.run(_ping(settings))
         return
 
     include_local, include_mcp = _resolve_modes(args)
@@ -527,9 +524,9 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if not include_local and not include_mcp:
-        # --chat-only：纯对话，走同步 provider
+        # --chat-only：纯对话，走异步 provider
         try:
-            _chat(settings)
+            asyncio.run(_chat(settings))
         except (ConfigurationError, ValueError, NotImplementedError) as exc:
             print(f"配置错误: {exc}")
         return

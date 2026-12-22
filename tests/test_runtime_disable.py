@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ import pytest
 from mcp.types import Tool
 
 from order_agent.agent.loop import AgentLoop
+from order_agent.llm.contracts import ChatResponse, Message
 from order_agent.mcp.config import ServerSpec, read_disabled_servers
 from order_agent.mcp.setup import DiscoveredServer
 from order_agent.runtime.contracts import ToolCall
@@ -241,53 +242,44 @@ def test_refresh_keeps_connection_alive(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- AgentLoop
 
 
-@dataclass
-class FakeMessage:
-    content: str | None = None
-
-    def model_dump(self, exclude_none: bool = False) -> dict[str, Any]:
-        return {"role": "assistant", "content": self.content}
-
-
-@dataclass
-class FakeChoice:
-    message: FakeMessage
-
-
-@dataclass
-class FakeResponse:
-    choices: list[FakeChoice]
-
-
-@dataclass
-class FakeCompletions:
-    responses: list[FakeResponse] = field(default_factory=list)
-    requests: list[dict[str, Any]] = field(default_factory=list)
-
-    async def create(self, **kwargs: Any) -> FakeResponse:
-        self.requests.append(kwargs)
-        return self.responses.pop(0)
-
-
-class FakeChat:
-    def __init__(self, responses: list[FakeResponse]) -> None:
-        self.completions = FakeCompletions(responses=responses)
-
-
 class FakeLLM:
-    """鸭子类型的 OpenAI 兼容异步客户端。"""
+    """实现 LLMProvider 协议的假客户端。"""
 
-    def __init__(self, responses: list[FakeResponse]) -> None:
-        self.chat = FakeChat(responses)
-        self.model = "fake-model"
+    def __init__(
+        self,
+        responses: list[ChatResponse],
+        model: str = "fake-model",
+    ) -> None:
+        self._responses = list(responses)
+        self.model = model
+        self.requests: list[dict[str, Any]] = []
 
-    @property
-    def requests(self) -> list[dict[str, Any]]:
-        return self.chat.completions.requests
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> ChatResponse:
+        """按预设顺序返回响应，并记录请求参数。"""
+        self.requests.append(
+            {
+                "messages": list(messages),
+                "tools": tools,
+                "tool_choice": tool_choice,
+            }
+        )
+        return self._responses.pop(0)
+
+    async def aclose(self) -> None:
+        """释放资源。"""
+        return None
 
 
-def _text_response(text: str) -> FakeResponse:
-    return FakeResponse(choices=[FakeChoice(message=FakeMessage(content=text))])
+def _text_response(text: str) -> ChatResponse:
+    """构造一个纯文本回复。"""
+    return ChatResponse(content=text)
 
 
 def test_agent_loop_hides_disabled_tools_from_model(tmp_path: Path) -> None:

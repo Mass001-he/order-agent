@@ -1,17 +1,22 @@
-"""Provider 适配层。
+"""工具调用适配层。
 
-在 provider 的 tool_call 结构与内部契约之间做翻译：
-- provider 的 assistant message -> list[ToolCall] + 解析失败的回执
+在模型的工具调用结构与内部契约之间做翻译：
+- ToolCallRequest -> list[ToolCall] + 解析失败的回执
 - 内部 ToolResultMessage -> provider 的 tool 消息
+
+命名说明：本模块处理的是"模型侧（LLM 提供商）的消息协议"，
+不是 MCP 侧的工具来源，后者由 mcp/normalize.py 负责。
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from pydantic import ValidationError
 
+from ..llm.contracts import ToolCallRequest
 from ..runtime.contracts import ToolCall, ToolResultMessage
 
 
@@ -27,12 +32,13 @@ def _invalid_arguments_receipt(tool_call_id: str, message: str) -> dict[str, Any
     }
 
 
-def parse_tool_calls(message: Any) -> tuple[list[ToolCall], list[dict[str, Any]]]:
-    """解析 provider 返回的 tool_calls。
+def parse_tool_calls(
+    tool_calls: Sequence[ToolCallRequest],
+) -> tuple[list[ToolCall], list[dict[str, Any]]]:
+    """解析模型请求的工具调用。
 
     Args:
-        message: provider 的 assistant message，需含 tool_calls 字段
-            （OpenAI 兼容结构：每项有 id 与 function.name / function.arguments）。
+        tool_calls: 模型请求的工具调用列表。
 
     Returns:
         (解析成功的 ToolCall 列表, 解析失败的回执消息列表)。
@@ -41,27 +47,24 @@ def parse_tool_calls(message: Any) -> tuple[list[ToolCall], list[dict[str, Any]]
     calls: list[ToolCall] = []
     invalid: list[dict[str, Any]] = []
 
-    for raw in getattr(message, "tool_calls", None) or []:
-        arguments = getattr(raw.function, "arguments", None)
+    for call in tool_calls:
         try:
-            parsed = json.loads(arguments or "{}")
+            parsed = json.loads(call.arguments or "{}")
         except (TypeError, ValueError):
             parsed = None
 
         if not isinstance(parsed, dict):
             invalid.append(
-                _invalid_arguments_receipt(raw.id, "工具参数不是合法 JSON 对象")
+                _invalid_arguments_receipt(call.id, "工具参数不是合法 JSON 对象")
             )
             continue
 
         try:
-            calls.append(
-                ToolCall(id=raw.id, name=raw.function.name, arguments=parsed)
-            )
+            calls.append(ToolCall(id=call.id, name=call.name, arguments=parsed))
         except ValidationError:
-            # provider 给出了空的 id / name，无法构成合法 ToolCall
+            # 模型给出了空的 id / name，无法构成合法 ToolCall
             invalid.append(
-                _invalid_arguments_receipt(raw.id, "工具调用缺少合法的 id 或 name")
+                _invalid_arguments_receipt(call.id, "工具调用缺少合法的 id 或 name")
             )
 
     return calls, invalid

@@ -10,7 +10,7 @@
 需要用户确认的工具必须先得到用户点头；没拿到就把拒绝结果当成一条 tool
 消息回填给模型，让它自己改口。
 
-约束：本模块只依赖 OpenAI 兼容的异步客户端（llm.chat.completions.create），
+约束：本模块只依赖 llm.contracts 的 LLMProvider 协议，
 不直接依赖具体 provider，也不碰 MCP。
 """
 
@@ -19,12 +19,12 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
 
+from ..llm.contracts import LLMProvider, Message, to_assistant_message
 from ..runtime.contracts import ExecutionContext, ToolCall, ToolError, ToolResultMessage
 from ..runtime.executor import ToolRuntime
 from ..runtime.registry import ToolDefinition, ToolSnapshot
-from .provider_adapter import parse_tool_calls, to_provider_tool_message
+from .tool_call_adapter import parse_tool_calls, to_provider_tool_message
 
 # 审批凭证签发方：(调用, 工具) -> 是否放行
 Approver = Callable[[ToolCall, ToolDefinition], bool]
@@ -58,7 +58,7 @@ class AgentLoop:
 
     def __init__(
         self,
-        llm: Any,
+        llm: LLMProvider,
         snapshot: ToolSnapshot,
         runtime: ToolRuntime,
         context: ExecutionContext,
@@ -71,8 +71,8 @@ class AgentLoop:
         """初始化循环。
 
         Args:
-            llm: OpenAI 兼容的异步客户端，需支持
-                ``await llm.chat.completions.create(...)``。
+            llm: 模型访问端口，需实现 llm.contracts.LLMProvider 协议
+                （async complete() 与 async aclose()）。
             snapshot: 本次对话可见的工具快照。
             runtime: 工具运行时，负责八道闸门与执行。
             context: 执行上下文（用户、租户、权限）。
@@ -97,7 +97,7 @@ class AgentLoop:
         self._max_rounds = max_rounds
         self._approver = approver
         self._confirmer = confirmer
-        self._messages: list[Any] = []
+        self._messages: list[Message] = []
 
         resolved_model = model or getattr(llm, "model", None)
         if not resolved_model:
@@ -117,7 +117,7 @@ class AgentLoop:
         self._messages.clear()
 
     @property
-    def messages(self) -> list[Any]:
+    def messages(self) -> list[Message]:
         """当前会话的消息历史（副本）。"""
         return list(self._messages)
 
@@ -153,18 +153,16 @@ class AgentLoop:
 
             # 传副本给模型：历史列表会在本轮持续追加，
             # 直接传引用会让「本次请求的内容」随后被改写
-            response = await self._llm.chat.completions.create(
-                model=self._model,
+            response = await self._llm.complete(
                 messages=list(messages),
                 tools=selected_tools,
                 tool_choice="auto",
             )
-            assistant_message = response.choices[0].message
-            messages.append(assistant_message.model_dump(exclude_none=True))
+            messages.append(to_assistant_message(response))
 
-            calls, invalid = parse_tool_calls(assistant_message)
+            calls, invalid = parse_tool_calls(response.tool_calls)
             if not calls and not invalid:
-                return assistant_message.content or "模型没有返回文本回复。"
+                return response.content or "模型没有返回文本回复。"
 
             # 参数非法的调用也要回一条 tool 消息，否则下一轮会因缺少回执被拒绝
             messages.extend(invalid)

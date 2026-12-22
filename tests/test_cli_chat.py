@@ -1,10 +1,11 @@
 """main.py 纯对话模式（--chat-only）的 CLI 测试。
 
-全部 mock 掉 llm.chat，不联网。
+全部 mock 掉 llm.complete，不联网。
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
@@ -13,13 +14,14 @@ from order_agent import main as main_module
 from order_agent.agent.prompts import SYSTEM_PROMPT
 from order_agent.config import Settings
 from order_agent.llm import ChatResponse, LLMError
+from order_agent.llm.contracts import Message
 
 
 class FakeLLM:
-    """记录调用参数的假 LLM。"""
+    """实现 LLMProvider 协议的假客户端。"""
 
     def __init__(self, responses: list[Any] | None = None) -> None:
-        self.calls: list[list[dict[str, Any]]] = []
+        self.calls: list[list[Message]] = []
         self.closed = False
         self._responses = list(responses or [])
 
@@ -27,9 +29,16 @@ class FakeLLM:
     def model(self) -> str:
         return "fake-model"
 
-    def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> ChatResponse:
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> ChatResponse:
         """按预设顺序返回响应；预设里放异常则抛出。"""
-        self.calls.append(messages)
+        self.calls.append(list(messages))
         if not self._responses:
             return ChatResponse(content="默认回复")
         result = self._responses.pop(0)
@@ -37,7 +46,8 @@ class FakeLLM:
             raise result
         return result
 
-    def close(self) -> None:
+    async def aclose(self) -> None:
+        """释放资源。"""
         self.closed = True
 
 
@@ -70,7 +80,7 @@ def test_chat_calls_llm_once_with_system_and_user(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """一轮对话只调用一次 llm.chat，且 messages 含 system + user。"""
+    """一轮对话只调用一次 llm.complete，且 messages 含 system + user。"""
     llm = FakeLLM(responses=[ChatResponse(content="你好呀")])
     _patch_llm(monkeypatch, llm)
     monkeypatch.setattr("builtins.input", _make_input(["你好", "exit"]))

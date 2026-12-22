@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
@@ -14,10 +14,11 @@ from order_agent.agent.loop import (
     SCENARIO_HINT,
     AgentLoop,
 )
-from order_agent.agent.provider_adapter import (
+from order_agent.agent.tool_call_adapter import (
     parse_tool_calls,
     to_provider_tool_message,
 )
+from order_agent.llm.contracts import ChatResponse, Message, ToolCallRequest
 from order_agent.runtime.contracts import (
     EmptyInput,
     ExecutionContext,
@@ -33,102 +34,55 @@ from order_agent.tools.local import build_local_tools, get_user_location
 # ---------------------------------------------------------------- 假 LLM
 
 
-@dataclass
-class FakeFunction:
-    name: str
-    arguments: str
+class FakeLLM:
+    """实现 LLMProvider 协议的假客户端。"""
 
-
-@dataclass
-class FakeToolCall:
-    id: str
-    function: FakeFunction
-
-
-@dataclass
-class FakeMessage:
-    content: str | None = None
-    tool_calls: list[FakeToolCall] = field(default_factory=list)
-
-    def model_dump(self, exclude_none: bool = False) -> dict[str, Any]:
-        data: dict[str, Any] = {"role": "assistant", "content": self.content}
-        if self.tool_calls:
-            data["tool_calls"] = [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments,
-                    },
-                }
-                for tc in self.tool_calls
-            ]
-        return data
-
-
-@dataclass
-class FakeChoice:
-    message: FakeMessage
-
-
-@dataclass
-class FakeResponse:
-    choices: list[FakeChoice]
-
-
-class FakeCompletions:
-    """记录请求参数的假 completions。"""
-
-    def __init__(self, responses: list[FakeResponse]) -> None:
+    def __init__(
+        self,
+        responses: list[ChatResponse],
+        model: str = "fake-model",
+    ) -> None:
         self._responses = list(responses)
+        self.model = model
         self.requests: list[dict[str, Any]] = []
 
-    async def create(self, **kwargs: Any) -> FakeResponse:
-        self.requests.append(kwargs)
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> ChatResponse:
+        """按预设顺序返回响应，并记录请求参数。"""
+        self.requests.append(
+            {
+                "messages": list(messages),
+                "tools": tools,
+                "tool_choice": tool_choice,
+            }
+        )
         return self._responses.pop(0)
 
-
-class FakeChat:
-    def __init__(self, responses: list[FakeResponse]) -> None:
-        self.completions = FakeCompletions(responses)
-
-
-class FakeLLM:
-    """鸭子类型的 OpenAI 兼容异步客户端。"""
-
-    def __init__(self, responses: list[FakeResponse], model: str = "fake-model") -> None:
-        self.chat = FakeChat(responses)
-        self.model = model
-
-    @property
-    def requests(self) -> list[dict[str, Any]]:
-        return self.chat.completions.requests
+    async def aclose(self) -> None:
+        """释放资源。"""
+        return None
 
 
-def _text_response(text: str) -> FakeResponse:
-    return FakeResponse(choices=[FakeChoice(message=FakeMessage(content=text))])
+def _text_response(text: str) -> ChatResponse:
+    """构造一个纯文本回复。"""
+    return ChatResponse(content=text)
 
 
 def _tool_response(
     call_id: str,
     name: str,
     arguments: str,
-) -> FakeResponse:
-    return FakeResponse(
-        choices=[
-            FakeChoice(
-                message=FakeMessage(
-                    content=None,
-                    tool_calls=[
-                        FakeToolCall(
-                            id=call_id,
-                            function=FakeFunction(name=name, arguments=arguments),
-                        )
-                    ],
-                )
-            )
-        ]
+) -> ChatResponse:
+    """构造一个带工具调用的回复。"""
+    return ChatResponse(
+        content=None,
+        tool_calls=(ToolCallRequest(id=call_id, name=name, arguments=arguments),),
     )
 
 
@@ -228,7 +182,7 @@ def test_run_returns_plain_text() -> None:
     assert len(llm.requests) == 1
 
     request = llm.requests[0]
-    assert request["model"] == "fake-model"
+    assert llm.model == "fake-model"
     assert request["tool_choice"] == "auto"
     assert request["tools"][0]["function"]["name"] == "local_get_user_location"
     assert request["messages"][0]["role"] == "system"
@@ -265,6 +219,7 @@ def test_tool_call_is_executed_and_fed_back() -> None:
     assert assistant[0]["tool_calls"][0]["function"]["name"] == (
         "local_get_user_location"
     )
+    assert assistant[0]["tool_calls"][0]["id"] == "call-1"
 
 
 def test_invalid_arguments_get_receipt_instead_of_raising() -> None:
@@ -293,16 +248,13 @@ def test_invalid_arguments_get_receipt_instead_of_raising() -> None:
 
 def test_parse_tool_calls_splits_valid_and_invalid() -> None:
     """同一批 tool_calls 里合法与非法参数被分开处理。"""
-    message = FakeMessage(
-        content=None,
-        tool_calls=[
-            FakeToolCall(id="c1", function=FakeFunction(name="a", arguments='{"x": 1}')),
-            FakeToolCall(id="c2", function=FakeFunction(name="b", arguments="oops")),
-            FakeToolCall(id="c3", function=FakeFunction(name="c", arguments="")),
-        ],
-    )
+    tool_calls = [
+        ToolCallRequest(id="c1", name="a", arguments='{"x": 1}'),
+        ToolCallRequest(id="c2", name="b", arguments="oops"),
+        ToolCallRequest(id="c3", name="c", arguments=""),
+    ]
 
-    calls, invalid = parse_tool_calls(message)
+    calls, invalid = parse_tool_calls(tool_calls)
 
     assert [(c.id, c.name, c.arguments) for c in calls] == [
         ("c1", "a", {"x": 1}),

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from ..config import Settings
-from .provider import LLMProvider, OpenAICompatibleProvider
+from .contracts import LLMProvider
+from .providers import OpenAICompatibleProvider
 
 
 def create_llm(settings: Settings) -> LLMProvider:

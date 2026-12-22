@@ -5,93 +5,77 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 
 from order_agent import main as main_module
+from order_agent.llm.contracts import ChatResponse, Message
 from order_agent.toolchain import build_toolchain
 
 # ---------------------------------------------------------------- 假 LLM
 
 
-@dataclass
-class FakeMessage:
-    content: str | None = None
-    tool_calls: list[Any] = field(default_factory=list)
+class FakeLLM:
+    """实现 LLMProvider 协议的假客户端。"""
 
-    def model_dump(self, exclude_none: bool = False) -> dict[str, Any]:
-        """转成 provider 兼容的消息字典。"""
-        return {"role": "assistant", "content": self.content}
-
-
-@dataclass
-class FakeChoice:
-    message: FakeMessage
-
-
-@dataclass
-class FakeResponse:
-    choices: list[FakeChoice]
-
-
-class FakeCompletions:
-    def __init__(self, responses: list[FakeResponse]) -> None:
+    def __init__(self, responses: list[ChatResponse], model: str = "fake-model") -> None:
         self._responses = list(responses)
+        self.model = model
         self.requests: list[dict[str, Any]] = []
+        self.closed = False
 
-    async def create(self, **kwargs: Any) -> FakeResponse:
-        self.requests.append(kwargs)
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> ChatResponse:
+        """按预设顺序返回响应，并记录请求参数。"""
+        self.requests.append(
+            {
+                "messages": list(messages),
+                "tools": tools,
+                "tool_choice": tool_choice,
+            }
+        )
         return self._responses.pop(0)
 
-
-class FakeChat:
-    def __init__(self, responses: list[FakeResponse]) -> None:
-        self.completions = FakeCompletions(responses)
-
-
-class FakeAsyncOpenAI:
-    """假的 AsyncOpenAI 客户端。"""
-
-    instances: list["FakeAsyncOpenAI"] = []
-
-    def __init__(self, **kwargs: Any) -> None:
-        self.kwargs = kwargs
-        self.model = "fake-model"
-        self.chat = FakeChat([FakeResponse(choices=[FakeChoice(FakeMessage("助手答复"))])])
-        self.closed = False
-        FakeAsyncOpenAI.instances.append(self)
-
-    async def close(self) -> None:
+    async def aclose(self) -> None:
+        """释放资源。"""
         self.closed = True
 
 
 @pytest.fixture(autouse=True)
 def _reset_fakes() -> None:
-    FakeAsyncOpenAI.instances = []
+    """占位 fixture：保留 autouse 结构，便于后续扩展共享状态。"""
 
 
-def _text_response(text: str) -> FakeResponse:
-    return FakeResponse(choices=[FakeChoice(FakeMessage(text))])
+def _text_response(text: str) -> ChatResponse:
+    """构造一个纯文本回复。"""
+    return ChatResponse(content=text)
 
 
 def _patch_llm(
     monkeypatch: pytest.MonkeyPatch,
-    responses: list[FakeResponse] | None = None,
-) -> list[FakeAsyncOpenAI]:
-    """替换 AsyncOpenAI，返回一个用来断言的假客户端列表。"""
-    created: list[FakeAsyncOpenAI] = []
+    responses: list[ChatResponse] | None = None,
+) -> list[FakeLLM]:
+    """替换 create_llm，返回一个用来断言的假客户端列表。"""
+    created: list[FakeLLM] = []
 
-    def factory(**kwargs: Any) -> FakeAsyncOpenAI:
-        client = FakeAsyncOpenAI(**kwargs)
+    def factory(settings: Any) -> FakeLLM:
         if responses is not None:
-            client.chat = FakeChat(responses)
+            client = FakeLLM(responses)
+        else:
+            client = FakeLLM([_text_response("助手答复")])
         created.append(client)
         return client
 
-    monkeypatch.setattr(main_module, "AsyncOpenAI", factory)
+    monkeypatch.setattr(main_module, "create_llm", factory)
     return created
 
 
@@ -136,15 +120,14 @@ def test_default_mode_mounts_tools_and_calls_llm(
 ) -> None:
     """默认模式挂载工具，并把 tools 参数传给模型。"""
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
-    created: list[FakeAsyncOpenAI] = []
+    created: list[FakeLLM] = []
 
-    def factory(**kwargs: Any) -> FakeAsyncOpenAI:
-        client = FakeAsyncOpenAI(**kwargs)
-        client.chat = FakeChat([_text_response("推荐生椰拿铁大杯")])
+    def factory(settings: Any) -> FakeLLM:
+        client = FakeLLM([_text_response("推荐生椰拿铁大杯")])
         created.append(client)
         return client
 
-    monkeypatch.setattr(main_module, "AsyncOpenAI", factory)
+    monkeypatch.setattr(main_module, "create_llm", factory)
     captured = _patch_toolchain(monkeypatch)
     monkeypatch.setattr("builtins.input", _make_input(["我想喝咖啡", "exit"]))
 
@@ -156,7 +139,7 @@ def test_default_mode_mounts_tools_and_calls_llm(
     assert captured[0]["include_local"] is True
     assert captured[0]["include_mcp"] is True
 
-    request = created[0].chat.completions.requests[0]
+    request = created[0].requests[0]
     assert request["tools"]
     assert request["tool_choice"] == "auto"
 
@@ -238,28 +221,10 @@ def test_chat_only_mode_does_not_open_a_toolchain(
     monkeypatch.setattr(
         main_module,
         "create_llm",
-        lambda settings: _FakeSyncLLM(),
+        lambda settings: FakeLLM([_text_response("纯对话回复")]),
     )
     monkeypatch.setattr("builtins.input", _make_input(["你好", "exit"]))
 
     main_module.main(["--chat-only"])
 
     assert calls == []
-
-
-class _FakeSyncLLM:
-    """--chat-only 用的同步 provider 替身。"""
-
-    model = "fake-model"
-
-    def __init__(self) -> None:
-        from order_agent.llm import ChatResponse
-
-        self._response = ChatResponse(content="纯对话回复")
-
-    def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
-        """返回固定回复。"""
-        return self._response
-
-    def close(self) -> None:
-        """释放资源。"""

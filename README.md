@@ -4,6 +4,9 @@
 
 当前进度：**第 9 步 —— MCP 接入**。已支持多 provider 配置切换、纯对话模式、运行时数据契约、工具注册表、八道闸门、本地工具、AgentLoop 工具调用链路，以及 MCP Server 的连接与工具装配。
 
+LLM 接入层已完成 **P0：异步统一入口** 改造：`llm/` 是全项目唯一的模型调用入口，
+Agent 层只依赖项目自有协议，不再直接依赖任何厂商 SDK。
+
 交互式的 `order-agent` 现在是完整的 Agent 模式：本地工具与 MCP 工具挂进同一条工具链，模型可以直接调工具；
 高风险操作（下单、支付等）会先向你确认；对话支持多轮上下文。
 
@@ -63,6 +66,50 @@ order-agent --mcp-config ./mcp.json
 
 默认模式下如果 MCP 全部连不上，会提示并降级为“只用本地工具”继续跑；
 `--mcp-only` 不降级，直接报错。
+
+## LLM 接入层
+
+`llm/` 是全项目**唯一**调用模型的地方：CLI 的 `--chat-only`、`--check --ping` 与 Agent 主链路
+走同一条路径，靠 `create_llm(settings)` 按配置选后端。
+
+```
+调用方（main.py / AgentLoop）
+        │  只依赖 LLMProvider 协议
+        ▼
+llm/contracts.py    Message / ToolCallRequest / TokenUsage / ChatResponse / LLMProvider
+        │
+        ▼
+llm/providers/      openai_compat.py（httpx 异步，deepseek / openai / qwen / ollama 共用）
+```
+
+### 端口与适配器
+
+- **端口（Port）**：`llm/contracts.py` 里的 `LLMProvider` 协议，只要求三样东西：
+  `model` 属性、`async complete(...)`、`async aclose()`。Agent 层只认这个协议，
+  不认任何厂商 SDK；换厂商只换适配器，不动调用方。
+- **适配器（Adapter）**：`llm/providers/` 下的具体实现，负责把各家响应归一成 `ChatResponse`。
+  目前只实现了 OpenAI 兼容协议；`anthropic` 的消息格式不同，尚未适配，
+  选它会直接报错，而不是静默走错协议。
+
+### 统一异常
+
+provider 把底层异常统一转成 `LLMError`，带 `kind`（失败原因）与 `retryable`（是否值得原样重试）：
+
+| kind | 触发场景 | retryable |
+| --- | --- | --- |
+| `AUTH` | 401 / 403，凭证无效 | 否 |
+| `RATE_LIMIT` | 429，被限流 | 是 |
+| `TIMEOUT` | 请求超时 | 是 |
+| `BAD_REQUEST` | 其他 4xx，请求本身有问题 | 否 |
+| `UPSTREAM` | 5xx，上游服务报错 | 是 |
+| `BAD_RESPONSE` | 响应不是合法 JSON，或结构对不上 | 否 |
+| `NETWORK` | 连不上上游 | 是 |
+
+### tool_call id 归一化
+
+模型偶尔会漏掉 `tool_call.id`。空 id 会让下一轮请求被上游拒绝
+（每个 tool_call 都必须有对应的 tool 回执），所以在 llm 层统一补一个占位 id，
+解析与回填共用同一份结果，ID 天然对齐。
 
 ## MCP 配置
 
@@ -306,7 +353,8 @@ ToolPolicy(
 uv run pytest
 ```
 
-测试全部 mock 掉 LLM 调用，不联网。
+测试全部 mock 掉 LLM 调用，不联网：`llm/` 层用 `httpx.MockTransport` 拦截请求，
+其余用例直接用假 provider。
 
 ## 目录结构
 
@@ -315,11 +363,13 @@ src/order_agent/
 ├── agent/          # Agent 层
 │   ├── loop.py      # BASE_SYSTEM_PROMPT / SCENARIO_HINT / AgentLoop（多轮上下文 + 审批/确认钩子）
 │   ├── prompts.py   # SYSTEM_PROMPT
-│   └── provider_adapter.py # parse_tool_calls / to_provider_tool_message
-├── llm/            # provider 抽象、OpenAI 兼容实现、工厂
-│   ├── errors.py   # LLMError
-│   ├── factory.py  # create_llm(settings)
-│   └── provider.py # ChatResponse / OpenAICompatibleProvider
+│   └── tool_call_adapter.py # parse_tool_calls / to_provider_tool_message（模型侧消息协议翻译）
+├── llm/            # 模型访问端口（Port）与提供商适配器（Adapter），全项目唯一的模型调用入口
+│   ├── contracts.py # Message / ToolCallRequest / TokenUsage / ChatResponse / LLMProvider 协议
+│   ├── errors.py   # LLMError + LLMErrorKind（失败原因分类 + retryable 标记）
+│   ├── factory.py  # create_llm(settings)：按配置选后端
+│   └── providers/
+│       └── openai_compat.py # OpenAI 兼容协议后端（httpx 异步）
 ├── mcp/            # MCP 接入层
 │   ├── config.py   # ServerSpec / load_server_specs（读 mcp.json）/ 禁用名单与黑名单解析
 │   ├── connection.py # connect_servers（连接 + 生命周期托管，原 loop_app.py）
