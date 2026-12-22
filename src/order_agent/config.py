@@ -82,6 +82,28 @@ class Settings(BaseModel):
     # ---- 当前使用的 LLM，切换这里即可 ----
     llm_provider: str = "deepseek"
 
+    # ---- LLM 调用策略（网关层，全项目唯一的 LLM 重试决策点）----
+    # 单次调用最多重试几次（不含首次尝试）
+    llm_max_retries: int = 2
+    # 整个会话允许的总重试次数；防"轮次循环 × 单次重试"相乘
+    llm_retry_budget: int = 8
+    # 重试退避基数（秒），指数增长
+    llm_retry_backoff_s: float = 0.5
+    # 单次调用（含全部重试）的墙钟上限（秒）
+    llm_retry_deadline_s: float = 45.0
+    # 单次尝试的超时上限（秒）
+    llm_timeout_s: float = 20.0
+
+    # ---- LLM token 配额（护栏，不是计费）----
+    # 单次请求的最大输出 token；太小会截断 tool_call 的 JSON
+    llm_max_tokens: int = 4096
+    # 单次请求的最大上下文 token；超过就在发请求前本地拒绝
+    llm_context_tokens: int = 60000
+    # 一次用户输入（一个轮次）允许累计消耗的 token
+    llm_turn_tokens: int = 120000
+    # 整个会话允许累计消耗的 token
+    llm_session_tokens: int = 500000
+
     # ---- DeepSeek ----
     deepseek_api_key: str | None = None
     deepseek_base_url: str = "https://api.deepseek.com/v1"
@@ -122,6 +144,9 @@ class Settings(BaseModel):
     agent_permissions: str | None = None
     # 会话用户标识，决定本地画像工具查谁的画像
     agent_user_id: str = "cust-1001"
+    # 同一 (工具, 参数) 在一次会话内最多执行几次；
+    # 超过后模型再原样重调也不再执行，防止语义重试无限循环
+    agent_call_retry_budget: int = 2
 
     # ---- 其他 ----
     default_lat: float = 39.9087

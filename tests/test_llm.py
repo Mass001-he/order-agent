@@ -26,6 +26,7 @@ from order_agent.llm.contracts import (
 )
 from order_agent.llm.errors import LLMError, LLMErrorKind
 from order_agent.llm.providers import OpenAICompatibleProvider
+from order_agent.llm.retry import RetryingProvider
 
 BASE_URL = "https://llm.test/v1"
 CHAT_URL = f"{BASE_URL}/chat/completions"
@@ -380,8 +381,8 @@ def test_unexpected_structure_maps_to_bad_response(body: dict[str, Any]) -> None
 # ---------------------------------------------------------------- 工厂
 
 
-def test_create_llm_returns_openai_compatible_provider() -> None:
-    """deepseek 走 OpenAI 兼容协议。"""
+def test_create_llm_returns_retrying_provider() -> None:
+    """deepseek 走 OpenAI 兼容协议，并被网关包一层重试与配额。"""
     settings = Settings(
         llm_provider="deepseek",
         deepseek_api_key="key",
@@ -391,10 +392,28 @@ def test_create_llm_returns_openai_compatible_provider() -> None:
 
     provider = create_llm(settings)
 
-    assert isinstance(provider, OpenAICompatibleProvider)
+    assert isinstance(provider, RetryingProvider)
     assert isinstance(provider, LLMProvider)
     assert provider.model == "deepseek-chat"
-    assert provider.chat_url == "https://api.deepseek.com/v1/chat/completions"
+
+    base = provider._base
+    assert isinstance(base, OpenAICompatibleProvider)
+    assert base.chat_url == "https://api.deepseek.com/v1/chat/completions"
+
+
+def test_create_llm_injects_timeout_into_provider() -> None:
+    """单次尝试的超时由策略注入，不再硬编码在适配器里。"""
+    settings = Settings(
+        llm_provider="deepseek",
+        deepseek_api_key="key",
+        llm_timeout_s=12.0,
+    )
+
+    provider = create_llm(settings)
+
+    base = provider._base
+    assert isinstance(base, OpenAICompatibleProvider)
+    assert base._client.timeout == httpx.Timeout(12.0)
 
 
 def test_create_llm_rejects_unknown_provider() -> None:

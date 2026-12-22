@@ -159,16 +159,6 @@ _ACTION_DEFAULTS: dict[str, tuple[Risk, Effect, bool]] = {
     "unknown": ("high", "unknown", True),
 }
 
-# 副作用分类 -> 允许的自动重试次数
-# 只读与幂等写允许同参重试一次；写与提交类一律 0（重放会重复下单）。
-_MAX_RETRIES_BY_EFFECT: dict[Effect, int] = {
-    "read": 1,
-    "idempotent_write": 1,
-    "write": 0,
-    "commit": 0,
-    "unknown": 0,
-}
-
 # 覆盖写（同样的参数重复执行结果一致）的开头词
 _COVER_WRITE_HEADS = frozenset({"update", "edit", "set", "modify", "change"})
 
@@ -511,7 +501,6 @@ def build_registry(
                 denied=_is_denied(remote_name, denied_tools),
                 requires_confirmation=remote_policy.requires_confirmation,
                 timeout_s=MCP_TIMEOUT_S,
-                max_retries=_MAX_RETRIES_BY_EFFECT[remote_policy.effect],
                 dependencies=(spec.dependency,),
             )
 

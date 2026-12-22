@@ -240,6 +240,16 @@ class ToolRuntime:
             if not policy.retry_eligible:
                 return result
 
+            # 重试前重查闸门 3：退避窗口里工具可能被禁用，
+            # 禁用要"立即生效"，不能因为在重试就绕过。
+            if not self._enabled.get(prepared.tool.name, True):
+                return self._error(
+                    call,
+                    prepared.tool,
+                    "TOOL_DISABLED",
+                    f"工具已被禁用: {prepared.tool.name}",
+                )
+
             delay = policy.retry_backoff_s * (2**retry_no)
             logger.warning(
                 "tool_retry tool=%s call_id=%s attempt=%d delay=%.2fs",

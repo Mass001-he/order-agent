@@ -35,7 +35,13 @@ from .config import (
     active_env_file,
     get_settings,
 )
-from .llm import LLMError, Message, create_llm
+from .llm import (
+    LLMError,
+    LLMQuotaExceeded,
+    Message,
+    build_quota,
+    create_llm,
+)
 from .mcp.config import (
     ServerSpec,
     apply_disabled_servers,
@@ -50,6 +56,9 @@ from .toolchain import ToolChain, toolchain_session
 
 # 结束对话的关键词
 EXIT_WORDS = frozenset({"exit", "quit", "q"})
+
+# 重置会话的命令：清空历史与配额账本
+RESET_COMMAND = "/reset"
 
 # 横幅里最多展示几个工具名
 BANNER_TOOL_LIMIT = 8
@@ -219,7 +228,8 @@ async def _ping(settings: Settings) -> None:
 
 async def _chat(settings: Settings) -> None:
     """纯对话模式：不接工具，直接与 LLM 多轮对话。"""
-    llm = create_llm(settings)
+    quota = build_quota(settings)
+    llm = create_llm(settings, quota=quota)
     history: list[Message] = [{"role": "system", "content": SYSTEM_PROMPT}]
 
     print(f"已连接 provider={settings.provider} model={llm.model}，输入 exit 退出。")
@@ -233,12 +243,23 @@ async def _chat(settings: Settings) -> None:
 
             if user_input.lower() in EXIT_WORDS:
                 break
+            if user_input == RESET_COMMAND:
+                history = [{"role": "system", "content": SYSTEM_PROMPT}]
+                quota.reset_session()
+                print("已重置会话。")
+                continue
             if not user_input:
                 continue
+
+            # 一次用户输入 = 一个轮次：轮次级配额清零（会话级保留）
+            quota.begin_turn()
 
             messages = history + [{"role": "user", "content": user_input}]
             try:
                 resp = await llm.complete(messages)
+            except LLMQuotaExceeded as exc:
+                print(f"配额不足: {exc}（输入 {RESET_COMMAND} 可开启新会话）")
+                continue
             except LLMError as exc:
                 print(f"LLM 调用失败: {exc}")
                 continue
@@ -336,6 +357,10 @@ async def _repl(agent: AgentLoop) -> None:
 
         if user_input.lower() in EXIT_WORDS:
             break
+        if user_input == RESET_COMMAND:
+            agent.reset()
+            print("已重置会话。")
+            continue
         if not user_input:
             continue
 
@@ -344,6 +369,9 @@ async def _repl(agent: AgentLoop) -> None:
         except (EOFError, KeyboardInterrupt):
             print()
             break
+        except LLMQuotaExceeded as exc:
+            print(f"配额不足: {exc}（输入 {RESET_COMMAND} 可开启新会话）")
+            continue
         except LLMError as exc:
             print(f"LLM 调用失败: {exc}")
             continue
@@ -378,7 +406,8 @@ async def _agent_session(
             _notice(f"{exc}（本次降级为只用本地工具）")
 
     # 全项目只经由 llm/ 层访问模型，不在这里直接碰厂商 SDK
-    llm = create_llm(settings)
+    quota = build_quota(settings)
+    llm = create_llm(settings, quota=quota)
     try:
         async with toolchain_session(
             specs,
@@ -404,6 +433,8 @@ async def _agent_session(
                 approver=_make_approver(),
                 confirmer=_make_confirmer(),
                 snapshot_provider=chain.refresh,
+                quota=quota,
+                call_retry_budget=settings.agent_call_retry_budget,
             )
             _print_banner(settings, model, chain)
             await _repl(agent)

@@ -64,6 +64,9 @@ order-agent --user-id cust-2002
 order-agent --mcp-config ./mcp.json
 ```
 
+对话过程中输入 `/reset` 可以清空对话历史与配额账本，开启一段新会话：
+上下文、token 累计、重试预算与同参重调指纹账全部重新计算。
+
 默认模式下如果 MCP 全部连不上，会提示并降级为“只用本地工具”继续跑；
 `--mcp-only` 不降级，直接报错。
 
@@ -75,6 +78,9 @@ order-agent --mcp-config ./mcp.json
 ```
 调用方（main.py / AgentLoop）
         │  只依赖 LLMProvider 协议
+        ▼
+llm/retry.py         RetryingProvider（网关：重试 + 配额拦截，唯一决策点）
+        │
         ▼
 llm/contracts.py    Message / ToolCallRequest / TokenUsage / ChatResponse / LLMProvider
         │
@@ -104,6 +110,7 @@ provider 把底层异常统一转成 `LLMError`，带 `kind`（失败原因）�
 | `UPSTREAM` | 5xx，上游服务报错 | 是 |
 | `BAD_RESPONSE` | 响应不是合法 JSON，或结构对不上 | 否 |
 | `NETWORK` | 连不上上游 | 是 |
+| `QUOTA` | 本地配额超限（token / 重试预算 / 墙钟） | 否 |
 
 ### tool_call id 归一化
 
@@ -329,8 +336,92 @@ ToolPolicy(
 （`max_retries > 0` 且工具幂等）。退避是指数的：`retry_backoff_s * 2^重试次数`。
 
 这意味着**非幂等的写操作永远不会自动重放**——超时也只执行一次，
-绝不出现“超时了又下了一单”的情况。默认值按 effect 给：
-读类 1 次、`write` / `commit` / `unknown` 一律 0 次。
+绝不出现“超时了又下了一单”的情况。
+
+`max_retries` 的**唯一来源**是 `runtime/policy.py` 的派生表 `default_max_retries(effect)`：
+只读与幂等写 1 次，`write` / `commit` / `unknown` 一律 0 次。
+本地工具与 MCP 工具都不再各自硬编码——两处写迟早打架。
+
+重试前会**重查闸门 3**（工具开关）：退避窗口里被禁用的工具不再重放，
+改为返回 `TOOL_DISABLED`。禁用必须“立即生效”，不能因为在重试就绕过。
+
+### LLM 重试与配额
+
+LLM 层的重试只有一个决策点：`llm/retry.py` 的 `RetryingProvider`（网关）。
+底层适配器只负责“发一次请求、翻译响应与异常”，该不该重试、什么时候停、
+还剩多少额度全部由网关判。
+
+网关对模型是透明的：重试成功后模型拿到的是最终结果，不占 AgentLoop 的轮次额度，
+也不往消息历史里塞任何东西。
+
+#### kind → 重试决策
+
+重试要同时过两道闸门：**分类层**说“瞬态”（`LLMError.retryable`）
++ **策略层**许可（`kind ∈ retryable_kinds`）。少任何一道都可能让
+“永远不会成功”的调用反复重试。
+
+| kind | 触发场景 | 可重试 |
+| --- | --- | --- |
+| `AUTH` | 401 / 403 | 否 |
+| `BAD_REQUEST` | 其他 4xx | 否 |
+| `BAD_RESPONSE` | 响应结构异常 | 否 |
+| `BACKEND` | 后端不可用 | 否 |
+| `QUOTA` | 本地配额超限 | 否 |
+| `NETWORK` | 连不上上游 | 是 |
+| `TIMEOUT` | 请求超时 | 是 |
+| `UPSTREAM` | 5xx | 是 |
+| `RATE_LIMIT` | 429 | 是（退避基数更大，并尊重 `Retry-After`） |
+
+重试参数（均可在 `.env` 调整）：
+
+| 配置项 | 默认 | 含义 |
+| --- | --- | --- |
+| `LLM_MAX_RETRIES` | 2 | 单次调用最多重试几次（不含首次尝试） |
+| `LLM_RETRY_BUDGET` | 8 | 整个会话允许的总重试次数 |
+| `LLM_RETRY_BACKOFF_S` | 0.5 | 指数退避基数（秒） |
+| `LLM_RETRY_DEADLINE_S` | 45 | 单次调用（含全部重试）的墙钟上限（秒） |
+| `LLM_TIMEOUT_S` | 20 | 单次尝试的超时上限（秒） |
+
+`LLM_TIMEOUT_S` 必须 ≤ `LLM_RETRY_DEADLINE_S`：单次超时就会吃光整个 deadline，
+等于永远没有重试空间（策略层会直接报错）。会话级重试预算防的是
+“轮次循环 × 单次重试”相乘。
+
+#### 四种限额
+
+| 限额 | 配置项 | 默认 | 归属 | 越界时的行为 |
+| --- | --- | --- | --- | --- |
+| 单次输出 | `LLM_MAX_TOKENS` | 4096 | 网关 | 传给上游 |
+| 单次上下文 | `LLM_CONTEXT_TOKENS` | 60000 | 网关 | **发请求前**本地拒发 |
+| 单轮次 | `LLM_TURN_TOKENS` | 120000 | AgentLoop 开启轮次账 | 发请求前本地拒发 |
+| 整会话 | `LLM_SESSION_TOKENS` | 500000 | AgentLoop 持有会话账 | 发请求前本地拒发 |
+
+归属按“谁拥有边界信息分”：网关知道这次请求有多大、单次能发多少；
+AgentLoop 知道一次用户输入算一轮、整个会话有多长。
+
+`LLM_MAX_TOKENS` 不能调小：太小会截断 tool_call 的 JSON，
+上游返回不完整内容会被归成 `BAD_RESPONSE`（不可重试），工具链直接报废。
+
+#### 保守记账
+
+失败尝试按**预估输入成本**记账（`charge_failed_attempt`），不是记 0。
+超时或 5xx 时上游可能已经生成完并计费，只是响应没回来，错误响应里没有 usage。
+记 0 会让账本严重失真——一轮超时风暴在本地显示 0 token，实际烧掉好几份 prompt 的钱。
+
+但**不是所有失败都记账**：鉴权失败（401/403）、请求本身非法（400）、被限流（429）
+这三类上游并没有生成内容，照记会让账本虚高，把“没花钱”误报成“快到上限了”。
+只有 `TIMEOUT` / `NETWORK` / `UPSTREAM` / `BAD_RESPONSE` 这四种
+可能已计费的失败才入账。
+
+token 估算走字符启发式（CJK 1 字 ≈ 1 token，其余 4 字符 ≈ 1 token），
+并把上次观测到的真实 `prompt_tokens` 当作本次估算的下界。
+它是**护栏**，不是计费：只判断“会不会超”，不出账单。
+
+#### 语义重试预算
+
+模型可能原样重调同一个工具（同一工具 + 同一参数）。这类重调不占轮次额度也没有退避，
+靠指纹计数封顶：同一 `(工具名, 规范化参数)` 在一次会话内最多执行
+`AGENT_CALL_RETRY_BUDGET`（默认 2）次，超了直接回一条 `RETRY_BUDGET_EXCEEDED`，不再执行。
+参数按 key 排序后序列化，`{"a":1,"b":2}` 与 `{"b":2,"a":1}` 算同一次调用。
 
 ### MCP 错误四层分类
 
@@ -366,8 +457,11 @@ src/order_agent/
 │   └── tool_call_adapter.py # parse_tool_calls / to_provider_tool_message（模型侧消息协议翻译）
 ├── llm/            # 模型访问端口（Port）与提供商适配器（Adapter），全项目唯一的模型调用入口
 │   ├── contracts.py # Message / ToolCallRequest / TokenUsage / ChatResponse / LLMProvider 协议
-│   ├── errors.py   # LLMError + LLMErrorKind（失败原因分类 + retryable 标记）
-│   ├── factory.py  # create_llm(settings)：按配置选后端
+│   ├── errors.py   # LLMError / LLMErrorKind / LLMRetriesExhausted / LLMQuotaExceeded / retry_decision
+│   ├── policy.py   # LLMRetryPolicy / LLMTokenPolicy：重试与配额声明（只声明，不执行）
+│   ├── quota.py    # LLMQuota：会话级配额账本（重试次数 / 墙钟 / token）
+│   ├── retry.py    # RetryingProvider：网关，全项目唯一的 LLM 重试决策点
+│   ├── factory.py  # build_quota(settings) / create_llm(settings, quota)：按配置装配网关
 │   └── providers/
 │       └── openai_compat.py # OpenAI 兼容协议后端（httpx 异步）
 ├── mcp/            # MCP 接入层

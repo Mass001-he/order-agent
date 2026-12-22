@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from order_agent.runtime.policy import ToolPolicy
+from order_agent.runtime.policy import ToolPolicy, default_max_retries
 
 
 def _policy(**overrides: Any) -> ToolPolicy:
@@ -104,6 +104,44 @@ def test_denied_flag_is_explicit() -> None:
     """拉黑是显式声明项，默认关闭。"""
     assert _policy().denied is False
     assert _policy(denied=True).denied is True
+
+
+# ---------------------------------------------------------------- 重试次数派生
+
+
+@pytest.mark.parametrize(
+    ("effect", "expected"),
+    [
+        ("read", 1),
+        ("idempotent_write", 1),
+        ("write", 0),
+        ("commit", 0),
+        ("unknown", 0),
+    ],
+)
+def test_max_retries_is_derived_from_effect(effect: str, expected: int) -> None:
+    """未声明 max_retries 时按副作用分类派生。"""
+    policy = _policy(effect=effect)
+
+    assert policy.max_retries == expected
+    assert default_max_retries(effect) == expected  # type: ignore[arg-type]
+
+
+def test_explicit_max_retries_overrides_the_derived_one() -> None:
+    """显式传值时以传入值为准。"""
+    policy = _policy(effect="read", max_retries=0)
+
+    assert policy.max_retries == 0
+    assert policy.retry_eligible is False
+
+
+def test_derived_retry_count_matches_retry_eligibility() -> None:
+    """派生出的重试次数与可重试资格始终一致。"""
+    assert _policy(effect="read").retry_eligible is True
+    assert _policy(effect="idempotent_write").retry_eligible is True
+    assert _policy(effect="write").retry_eligible is False
+    assert _policy(effect="commit").retry_eligible is False
+    assert _policy(effect="unknown").retry_eligible is False
 
 
 # ---------------------------------------------------------------- 构造校验

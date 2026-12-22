@@ -67,7 +67,7 @@ def _patch_llm(
     """替换 create_llm，返回一个用来断言的假客户端列表。"""
     created: list[FakeLLM] = []
 
-    def factory(settings: Any) -> FakeLLM:
+    def factory(settings: Any, quota: Any = None) -> FakeLLM:
         if responses is not None:
             client = FakeLLM(responses)
         else:
@@ -122,7 +122,7 @@ def test_default_mode_mounts_tools_and_calls_llm(
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
     created: list[FakeLLM] = []
 
-    def factory(settings: Any) -> FakeLLM:
+    def factory(settings: Any, quota: Any = None) -> FakeLLM:
         client = FakeLLM([_text_response("推荐生椰拿铁大杯")])
         created.append(client)
         return client
@@ -221,10 +221,40 @@ def test_chat_only_mode_does_not_open_a_toolchain(
     monkeypatch.setattr(
         main_module,
         "create_llm",
-        lambda settings: FakeLLM([_text_response("纯对话回复")]),
+        lambda settings, quota=None: FakeLLM([_text_response("纯对话回复")]),
     )
     monkeypatch.setattr("builtins.input", _make_input(["你好", "exit"]))
 
     main_module.main(["--chat-only"])
 
     assert calls == []
+
+
+def test_reset_command_clears_the_agent_session(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """/reset 在 Agent 模式下同样清空历史，开启新会话。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    created: list[FakeLLM] = []
+
+    def factory(settings: Any, quota: Any = None) -> FakeLLM:
+        client = FakeLLM([_text_response("第一轮"), _text_response("第二轮")])
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(main_module, "create_llm", factory)
+    _patch_toolchain(monkeypatch)
+    monkeypatch.setattr(
+        "builtins.input", _make_input(["你好", "/reset", "第二个问题", "exit"])
+    )
+
+    main_module.main([])
+
+    assert len(created[0].requests) == 2
+    second_messages = created[0].requests[1]["messages"]
+    assert [m.get("role") for m in second_messages] == ["system", "user"]
+    assert second_messages[1]["content"] == "第二个问题"
+
+    out = capsys.readouterr().out
+    assert "已重置会话" in out

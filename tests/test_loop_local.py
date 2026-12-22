@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 
 from order_agent.agent.loop import (
     BASE_SYSTEM_PROMPT,
@@ -18,10 +19,13 @@ from order_agent.agent.tool_call_adapter import (
     parse_tool_calls,
     to_provider_tool_message,
 )
-from order_agent.llm.contracts import ChatResponse, Message, ToolCallRequest
+from order_agent.llm.contracts import ChatResponse, Message, TokenUsage, ToolCallRequest
+from order_agent.llm.errors import LLMError
+from order_agent.llm.quota import LLMQuota
 from order_agent.runtime.contracts import (
     EmptyInput,
     ExecutionContext,
+    ToolBusinessError,
     ToolResultMessage,
     UserLocationOutput,
 )
@@ -39,7 +43,7 @@ class FakeLLM:
 
     def __init__(
         self,
-        responses: list[ChatResponse],
+        responses: list[ChatResponse | Exception],
         model: str = "fake-model",
     ) -> None:
         self._responses = list(responses)
@@ -54,7 +58,7 @@ class FakeLLM:
         tool_choice: str | None = None,
         **kwargs: Any,
     ) -> ChatResponse:
-        """按预设顺序返回响应，并记录请求参数。"""
+        """按预设顺序返回响应；预设里放异常则抛出。"""
         self.requests.append(
             {
                 "messages": list(messages),
@@ -62,11 +66,36 @@ class FakeLLM:
                 "tool_choice": tool_choice,
             }
         )
-        return self._responses.pop(0)
+        result = self._responses.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     async def aclose(self) -> None:
         """释放资源。"""
         return None
+
+
+class LooseArgs(BaseModel):
+    """接受任意参数的工具入参模型（用于验证参数参与指纹计算）。"""
+
+    model_config = ConfigDict(extra="allow")
+
+
+class FailingHandler:
+    """永远失败的处理器。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def __call__(
+        self,
+        params: Mapping[str, Any],
+        context: ExecutionContext,
+    ) -> Mapping[str, Any]:
+        """记录调用次数后抛出业务错误。"""
+        self.calls += 1
+        raise ToolBusinessError("TOOL_FAILED", "工具挂了", retry_scope="never")
 
 
 def _text_response(text: str) -> ChatResponse:
@@ -156,6 +185,29 @@ def _irreversible_snapshot():
             permission="profile:read",
             timeout_s=1.0,
             dependencies=("local-profile-store",),
+        ),
+        source="local",
+    )
+    registry.register(tool)
+    routes = {tool.name: tool.version}
+    return registry.snapshot(routes, {tool.name: True})
+
+
+def _failing_snapshot(handler: FailingHandler):
+    """构造一个只挂失败工具的快照。"""
+    registry = ToolRegistry()
+    tool = ToolDefinition(
+        name="local_broken",
+        version="1.0.0",
+        description="总是失败的工具",
+        input_model=LooseArgs,
+        output_model=UserLocationOutput,
+        handler=handler,
+        policy=ToolPolicy(
+            effect="read",
+            risk="low",
+            permission="profile:read",
+            timeout_s=1.0,
         ),
         source="local",
     )
@@ -506,3 +558,167 @@ def test_irreversible_tool_denied_when_confirmer_refuses() -> None:
     ]
     payload = json.loads(tool_messages[0]["content"])
     assert payload["code"] == "APPROVAL_REQUIRED"
+
+
+# ------------------------------------------------------- LLM 失败回滚孤儿消息
+
+
+def test_llm_failure_rolls_back_the_user_message() -> None:
+    """LLM 调用失败时撤掉本轮 user 消息，不留孤儿。"""
+    llm = FakeLLM([LLMError("连接被拒绝")])
+    agent = AgentLoop(llm, _local_snapshot(), _local_runtime(), _context())
+
+    with pytest.raises(LLMError):
+        _run(agent, "你好")
+
+    assert [m.get("role") for m in agent.messages] == ["system"]
+
+
+def test_next_turn_does_not_carry_the_orphan_message() -> None:
+    """失败的那一轮不留残影，下一轮只带自己的问题。"""
+    llm = FakeLLM(
+        [
+            LLMError("连接被拒绝"),
+            _text_response("第二个问题已回答"),
+        ]
+    )
+    agent = AgentLoop(llm, _local_snapshot(), _local_runtime(), _context())
+
+    with pytest.raises(LLMError):
+        _run(agent, "第一个问题")
+    answer = _run(agent, "第二个问题")
+
+    assert answer == "第二个问题已回答"
+    second_messages = llm.requests[1]["messages"]
+    assert [m.get("role") for m in second_messages] == ["system", "user"]
+    assert second_messages[1]["content"] == "第二个问题"
+
+
+# ------------------------------------------------------------ 同参重调预算
+
+
+def test_same_call_retry_budget_is_capped() -> None:
+    """同一 (工具, 参数) 反复失败时，预算用尽后不再执行。"""
+    handler = FailingHandler()
+    llm = FakeLLM(
+        [
+            _tool_response("c1", "local_broken", "{}"),
+            _tool_response("c2", "local_broken", "{}"),
+            _tool_response("c3", "local_broken", "{}"),
+            _text_response("我换个说法。"),
+        ]
+    )
+    agent = AgentLoop(
+        llm,
+        _failing_snapshot(handler),
+        _local_runtime(),
+        _context(),
+        call_retry_budget=2,
+    )
+
+    answer = _run(agent, "一直调")
+
+    assert answer == "我换个说法。"
+    # 只真正执行了两次，第三次被预算拦住
+    assert handler.calls == 2
+
+    receipts = [
+        m
+        for request in llm.requests
+        for m in request["messages"]
+        if m.get("role") == "tool" and m.get("tool_call_id") == "c3"
+    ]
+    payload = json.loads(receipts[0]["content"])
+    assert payload["code"] == "RETRY_BUDGET_EXCEEDED"
+
+
+def test_different_arguments_get_a_separate_budget() -> None:
+    """换了参数就是另一次调用，预算各自算。"""
+    handler = FailingHandler()
+    llm = FakeLLM(
+        [
+            _tool_response("c1", "local_broken", '{"x": 1}'),
+            _tool_response("c2", "local_broken", '{"x": 2}'),
+            _text_response("都失败了。"),
+        ]
+    )
+    agent = AgentLoop(
+        llm,
+        _failing_snapshot(handler),
+        _local_runtime(),
+        _context(),
+        call_retry_budget=1,
+    )
+
+    _run(agent, "试两个参数")
+
+    assert handler.calls == 2
+
+
+def test_reset_clears_the_fingerprint_budget() -> None:
+    """reset() 后指纹账清空，同样的调用可以重新执行。"""
+    handler = FailingHandler()
+    llm = FakeLLM(
+        [
+            _tool_response("c1", "local_broken", "{}"),
+            _tool_response("c2", "local_broken", "{}"),
+            _tool_response("c3", "local_broken", "{}"),
+            _text_response("我换个说法。"),
+            _tool_response("c4", "local_broken", "{}"),
+            _text_response("又试了一次。"),
+        ]
+    )
+    agent = AgentLoop(
+        llm,
+        _failing_snapshot(handler),
+        _local_runtime(),
+        _context(),
+        call_retry_budget=2,
+    )
+
+    _run(agent, "一直调")
+    assert handler.calls == 2
+
+    agent.reset()
+
+    _run(agent, "再来一次")
+    # reset 后预算重新开始算
+    assert handler.calls == 3
+
+
+def test_reset_clears_the_quota_ledger() -> None:
+    """reset() 同时清空配额账本。"""
+    quota = LLMQuota()
+    quota.take_retry()
+    llm = FakeLLM([_text_response("x")])
+    agent = AgentLoop(
+        llm,
+        _local_snapshot(),
+        _local_runtime(),
+        _context(),
+        quota=quota,
+    )
+
+    agent.reset()
+
+    assert quota.retries_used == 0
+    assert quota.session_tokens == 0
+
+
+def test_run_opens_a_new_turn_budget() -> None:
+    """每次 run() 开启新的轮次账，会话账保留。"""
+    quota = LLMQuota()
+    quota.charge(TokenUsage(prompt_tokens=100, completion_tokens=0, total_tokens=100))
+    llm = FakeLLM([_text_response("x")])
+    agent = AgentLoop(
+        llm,
+        _local_snapshot(),
+        _local_runtime(),
+        _context(),
+        quota=quota,
+    )
+
+    _run(agent, "你好")
+
+    assert quota.turn_tokens == 0
+    assert quota.session_tokens == 100

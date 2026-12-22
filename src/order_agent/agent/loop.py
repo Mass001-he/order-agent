@@ -10,6 +10,12 @@
 需要用户确认的工具必须先得到用户点头；没拿到就把拒绝结果当成一条 tool
 消息回填给模型，让它自己改口。
 
+失败处理：LLM 调用失败时撤掉本轮刚追加的 user 消息——它没被回答，
+留在历史里会变成孤儿消息，跟着下一轮一起发给模型。
+
+语义重试预算：模型可能原样重调同一个工具（同一工具 + 同一参数）。
+这类重调不占轮次额度也没有退避，靠指纹计数封顶。
+
 约束：本模块只依赖 llm.contracts 的 LLMProvider 协议，
 不直接依赖具体 provider，也不碰 MCP。
 """
@@ -21,6 +27,8 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from ..llm.contracts import LLMProvider, Message, to_assistant_message
+from ..llm.errors import LLMError
+from ..llm.quota import LLMQuota
 from ..runtime.contracts import ExecutionContext, ToolCall, ToolError, ToolResultMessage
 from ..runtime.executor import ToolRuntime
 from ..runtime.registry import ToolDefinition, ToolSnapshot
@@ -53,6 +61,22 @@ SCENARIO_HINT = """当前场景：综合对比推荐。
 不要凭空给出菜单里没有的商品；信息不足时先向用户澄清。"""
 
 
+def _fingerprint(call: ToolCall) -> str:
+    """工具调用的指纹：工具名 + 规范化参数。
+
+    参数要排序后序列化，否则 ``{"a":1,"b":2}`` 与 ``{"b":2,"a":1}``
+    会被当成两次不同的调用，预算就漏了。
+
+    Args:
+        call: 工具调用。
+
+    Returns:
+        指纹字符串。
+    """
+    payload = json.dumps(call.arguments, ensure_ascii=False, sort_keys=True, default=str)
+    return f"{call.name}|{payload}"
+
+
 class AgentLoop:
     """带工具调用能力的对话循环。"""
 
@@ -67,6 +91,8 @@ class AgentLoop:
         approver: Approver | None = None,
         confirmer: Confirmer | None = None,
         snapshot_provider: Callable[[], ToolSnapshot] | None = None,
+        quota: LLMQuota | None = None,
+        call_retry_budget: int = 2,
     ) -> None:
         """初始化循环。
 
@@ -85,6 +111,9 @@ class AgentLoop:
             snapshot_provider: 提供最新工具快照的可调用对象。
                 运行中禁用某个 MCP Server 时它会重建快照，
                 被禁的工具从模型可见范围里消失；为 None 时固定用初始快照。
+            quota: 会话级配额账本；为 None 时不做轮次级配额。
+            call_retry_budget: 同一 (工具, 参数) 在一次会话内最多执行几次。
+                超过后模型再原样重调也不再执行。
 
         Raises:
             ValueError: 既没有显式传 model，客户端也没有 model 属性。
@@ -97,7 +126,10 @@ class AgentLoop:
         self._max_rounds = max_rounds
         self._approver = approver
         self._confirmer = confirmer
+        self._quota = quota
+        self._call_retry_budget = max(call_retry_budget, 0)
         self._messages: list[Message] = []
+        self._call_failures: dict[str, int] = {}
 
         resolved_model = model or getattr(llm, "model", None)
         if not resolved_model:
@@ -113,8 +145,14 @@ class AgentLoop:
         return self._model
 
     def reset(self) -> None:
-        """清空对话历史，开始一段新会话。"""
+        """清空对话历史，开始一段新会话。
+
+        同时清掉同参重调的指纹计数与配额账本：新会话重新算额度。
+        """
         self._messages.clear()
+        self._call_failures.clear()
+        if self._quota is not None:
+            self._quota.reset_session()
 
     @property
     def messages(self) -> list[Message]:
@@ -143,35 +181,60 @@ class AgentLoop:
                     "content": BASE_SYSTEM_PROMPT + "\n" + SCENARIO_HINT,
                 }
             )
-        self._messages.append({"role": "user", "content": user_prompt})
+        user_message: Message = {"role": "user", "content": user_prompt}
+        self._messages.append(user_message)
         messages = self._messages
 
-        for _round_no in range(1, self._max_rounds + 1):
-            # 每轮都取最新快照：运行中被禁用的工具要能从模型可见范围里消失
-            snapshot = self._current_snapshot()
-            selected_tools = snapshot.provider_tools()
+        # 一次用户输入 = 一个轮次：轮次级配额清零（会话级保留）
+        if self._quota is not None:
+            self._quota.begin_turn()
 
-            # 传副本给模型：历史列表会在本轮持续追加，
-            # 直接传引用会让「本次请求的内容」随后被改写
-            response = await self._llm.complete(
-                messages=list(messages),
-                tools=selected_tools,
-                tool_choice="auto",
-            )
-            messages.append(to_assistant_message(response))
+        try:
+            for _round_no in range(1, self._max_rounds + 1):
+                # 每轮都取最新快照：运行中被禁用的工具要能从模型可见范围里消失
+                snapshot = self._current_snapshot()
+                selected_tools = snapshot.provider_tools()
 
-            calls, invalid = parse_tool_calls(response.tool_calls)
-            if not calls and not invalid:
-                return response.content or "模型没有返回文本回复。"
+                # 传副本给模型：历史列表会在本轮持续追加，
+                # 直接传引用会让「本次请求的内容」随后被改写
+                response = await self._llm.complete(
+                    messages=list(messages),
+                    tools=selected_tools,
+                    tool_choice="auto",
+                )
+                messages.append(to_assistant_message(response))
 
-            # 参数非法的调用也要回一条 tool 消息，否则下一轮会因缺少回执被拒绝
-            messages.extend(invalid)
+                calls, invalid = parse_tool_calls(response.tool_calls)
+                if not calls and not invalid:
+                    return response.content or "模型没有返回文本回复。"
 
-            for call in calls:
-                result = await self._invoke(call)
-                messages.append(to_provider_tool_message(result))
+                # 参数非法的调用也要回一条 tool 消息，否则下一轮会因缺少回执被拒绝
+                messages.extend(invalid)
+
+                for call in calls:
+                    result = await self._invoke(call)
+                    messages.append(to_provider_tool_message(result))
+        except LLMError:
+            # 本轮 user 消息没被回答，撤掉它：
+            # 留在历史里会变成孤儿消息，跟着下一轮一起发给模型。
+            self._discard(user_message)
+            raise
 
         raise RuntimeError("MAX_ROUNDS_EXCEEDED")
+
+    def _discard(self, message: Message) -> None:
+        """按对象身份从历史里撤掉一条消息。
+
+        不能按内容删：历史里可能有内容相同的两条 user 消息，
+        按内容删会误伤。
+
+        Args:
+            message: 要撤掉的消息对象。
+        """
+        for index in range(len(self._messages) - 1, -1, -1):
+            if self._messages[index] is message:
+                del self._messages[index]
+                return
 
     def _current_snapshot(self) -> ToolSnapshot:
         """取当前可见的工具快照。
@@ -200,6 +263,11 @@ class AgentLoop:
         tool = snapshot.tools.get(call.name)
         context = self._context
 
+        # 语义重试预算：同一 (工具, 参数) 反复失败时，再调一次也是同样的结果
+        fingerprint = _fingerprint(call)
+        if self._call_failures.get(fingerprint, 0) >= self._call_retry_budget:
+            return self._budget_exceeded(call)
+
         if tool is not None:
             need_approval = (
                 tool.policy.needs_approval
@@ -224,7 +292,36 @@ class AgentLoop:
                         confirmed_call_ids=context.confirmed_call_ids | {call.id},
                     )
 
-        return await self._runtime.invoke(snapshot, call, context)
+        result = await self._runtime.invoke(snapshot, call, context)
+        if result.is_error:
+            self._call_failures[fingerprint] = (
+                self._call_failures.get(fingerprint, 0) + 1
+            )
+        return result
+
+    def _budget_exceeded(self, call: ToolCall) -> ToolResultMessage:
+        """同参重调预算用尽：不再执行，直接告诉模型别再试了。
+
+        Args:
+            call: 模型发出的工具调用。
+
+        Returns:
+            带 RETRY_BUDGET_EXCEEDED 的错误结果。
+        """
+        message = (
+            f"同一调用已失败 {self._call_retry_budget} 次，不再重复执行：{call.name}。"
+            "请换一种问法或直接给出结论。"
+        )
+        return ToolResultMessage(
+            tool_call_id=call.id,
+            tool_name=call.name,
+            content=json.dumps(
+                {"code": "RETRY_BUDGET_EXCEEDED", "message": message},
+                ensure_ascii=False,
+            ),
+            is_error=True,
+            error=ToolError(code="RETRY_BUDGET_EXCEEDED", message=message),
+        )
 
     def _grant(
         self,

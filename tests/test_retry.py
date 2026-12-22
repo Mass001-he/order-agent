@@ -67,6 +67,30 @@ class SlowHandler:
         return {"ok": True}
 
 
+class DisablingHandler:
+    """第一次调用就把工具禁用，然后抛可重试错误。
+
+    模拟“退避窗口里工具被禁用”的场景：重试前必须重查闸门 3。
+    """
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.disable: Any = None
+
+    async def __call__(
+        self,
+        params: Mapping[str, Any],
+        context: ExecutionContext,
+    ) -> Mapping[str, Any]:
+        """禁用工具后抛出同参可重试错误。"""
+        self.calls += 1
+        if self.disable is not None:
+            self.disable()
+        raise ToolBusinessError(
+            "MCP_TRANSPORT_ERROR", "链路抖动", retry_scope="same_args"
+        )
+
+
 @pytest.fixture(autouse=True)
 def _record_backoff(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """把 asyncio.sleep 换成记录器：既不真的等，又能断言退避间隔。"""
@@ -225,3 +249,30 @@ def test_cancellation_is_not_swallowed() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         _invoke(tool)
+
+
+def test_disabled_tool_is_not_replayed_during_retry() -> None:
+    """重试期间工具被禁用时不再重放，直接返回 TOOL_DISABLED。"""
+    handler = DisablingHandler()
+    tool = _tool(handler, max_retries=1)
+
+    registry = ToolRegistry()
+    registry.register(tool)
+    snapshot = registry.snapshot({tool.name: tool.version}, {tool.name: True})
+    runtime = ToolRuntime({tool.name: True}, healthy_dependencies=set())
+    handler.disable = lambda: runtime.set_tool_enabled(tool.name, False)
+
+    context = ExecutionContext(
+        user_id="u-1",
+        tenant_id="t-1",
+        permissions=frozenset({tool.policy.permission}),
+    )
+    call = ToolCall(id="call-1", name=tool.name, arguments={})
+
+    result = asyncio.run(runtime.invoke(snapshot, call, context))
+
+    assert result.is_error is True
+    assert result.error is not None
+    assert result.error.code == "TOOL_DISABLED"
+    # 被禁用后不再重放：handler 只被调用过一次
+    assert handler.calls == 1

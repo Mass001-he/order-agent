@@ -4,7 +4,11 @@ deepseek / openai / qwen / ollama 都提供 OpenAI 兼容的
 ``POST {base_url}/chat/completions`` 接口，因此共用本实现。
 
 本模块把上游响应归一成 llm.contracts 里的内部结构，
+并把底层异常归一成 llm.errors 里的 LLMError，
 调用方不需要知道各家协议的差异。
+
+约束：本模块只做"发一次请求 + 翻译响应/异常"，
+不做重试——重试是网关层（llm/retry.py）的职责。
 """
 
 from __future__ import annotations
@@ -35,7 +39,7 @@ class OpenAICompatibleProvider:
         base_url: str,
         api_key: str,
         model: str,
-        timeout: float = 60.0,
+        timeout: float = 20.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """初始化 provider。
@@ -44,7 +48,7 @@ class OpenAICompatibleProvider:
             base_url: 服务端地址，形如 ``https://api.deepseek.com/v1``。
             api_key: 访问凭证。
             model: 模型名。
-            timeout: 单次请求的超时秒数。
+            timeout: 单次请求的超时秒数；由网关策略注入。
             transport: 可选的 httpx 传输层；生产环境留空，测试用它拦截请求。
         """
         self.base_url = base_url.rstrip("/")
@@ -102,27 +106,8 @@ class OpenAICompatibleProvider:
             response = await self._client.post(self.chat_url, json=payload)
             response.raise_for_status()
             data = response.json()
-        except httpx.TimeoutException as exc:
-            # TimeoutException 是 RequestError 的子类，必须先捕获，
-            # 否则超时会被误归成 NETWORK。
-            raise LLMError(
-                f"请求 {self.chat_url} 超时: {exc}",
-                kind=LLMErrorKind.TIMEOUT,
-                retryable=True,
-            ) from exc
-        except httpx.HTTPStatusError as exc:
-            raise _http_error(exc, self.chat_url) from exc
-        except httpx.RequestError as exc:
-            raise LLMError(
-                f"请求 {self.chat_url} 失败: {exc}",
-                kind=LLMErrorKind.NETWORK,
-                retryable=True,
-            ) from exc
-        except ValueError as exc:
-            raise LLMError(
-                f"{self.chat_url} 返回的不是合法 JSON: {exc}",
-                kind=LLMErrorKind.BAD_RESPONSE,
-            ) from exc
+        except Exception as exc:
+            raise _classify(exc, self.chat_url) from exc
 
         return _parse_response(data, self.chat_url, self.model)
 
@@ -135,6 +120,68 @@ class OpenAICompatibleProvider:
 
     async def __aexit__(self, *exc_info: object) -> None:
         await self.aclose()
+
+
+def _classify(exc: Exception, url: str) -> LLMError:
+    """把底层异常归一成带分类的 LLMError。
+
+    分类集中在这里，适配器不再在各个 except 分支里各写一套：
+    否则新增一种异常就要改多个地方，分类口径迟早不一致。
+
+    Args:
+        exc: 底层异常。
+        url: 请求地址。
+
+    Returns:
+        与异常性质对应的 LLMError。
+    """
+    if isinstance(exc, httpx.TimeoutException):
+        # TimeoutException 是 RequestError 的子类，必须先判，
+        # 否则超时会被误归成 NETWORK。
+        return LLMError(
+            f"请求 {url} 超时: {exc}",
+            kind=LLMErrorKind.TIMEOUT,
+            retryable=True,
+        )
+    if isinstance(exc, httpx.HTTPStatusError):
+        return _http_error(exc, url)
+    if isinstance(exc, httpx.RequestError):
+        return LLMError(
+            f"请求 {url} 失败: {exc}",
+            kind=LLMErrorKind.NETWORK,
+            retryable=True,
+        )
+    if isinstance(exc, ValueError):
+        return LLMError(
+            f"{url} 返回的不是合法 JSON: {exc}",
+            kind=LLMErrorKind.BAD_RESPONSE,
+        )
+    # 认不出来：fail-closed，不重试
+    return LLMError(
+        f"请求 {url} 失败: {exc}",
+        kind=LLMErrorKind.BAD_RESPONSE,
+    )
+
+
+def _parse_retry_after(raw: str | None) -> float | None:
+    """解析 Retry-After 响应头。
+
+    只支持"秒数"形式；HTTP-date 形式解析不了就当没给，
+    反正本地还有一层退避兜底。
+
+    Args:
+        raw: 响应头原始值。
+
+    Returns:
+        建议等待的秒数；没有有效值时为 None。
+    """
+    if not raw:
+        return None
+    try:
+        seconds = float(raw.strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds >= 0 else None
 
 
 def _http_error(exc: httpx.HTTPStatusError, url: str) -> LLMError:
@@ -151,6 +198,7 @@ def _http_error(exc: httpx.HTTPStatusError, url: str) -> LLMError:
     detail = exc.response.text.strip()
     if len(detail) > MAX_ERROR_DETAIL:
         detail = detail[:MAX_ERROR_DETAIL] + "..."
+    retry_after = _parse_retry_after(exc.response.headers.get("Retry-After"))
 
     if status in (401, 403):
         kind, retryable = LLMErrorKind.AUTH, False
@@ -165,6 +213,7 @@ def _http_error(exc: httpx.HTTPStatusError, url: str) -> LLMError:
         f"HTTP {status} {url}: {detail}",
         kind=kind,
         retryable=retryable,
+        retry_after_s=retry_after,
     )
 
 

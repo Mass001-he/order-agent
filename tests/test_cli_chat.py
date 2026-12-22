@@ -13,7 +13,7 @@ import pytest
 from order_agent import main as main_module
 from order_agent.agent.prompts import SYSTEM_PROMPT
 from order_agent.config import Settings
-from order_agent.llm import ChatResponse, LLMError
+from order_agent.llm import ChatResponse, LLMError, LLMQuotaExceeded
 from order_agent.llm.contracts import Message
 
 
@@ -68,7 +68,7 @@ def _patch_llm(monkeypatch: pytest.MonkeyPatch, llm: FakeLLM) -> list[Settings]:
     """把 create_llm 换成假实现，并返回捕获到的 settings 列表。"""
     captured: list[Settings] = []
 
-    def fake_create_llm(settings: Settings) -> FakeLLM:
+    def fake_create_llm(settings: Settings, quota: Any = None) -> FakeLLM:
         captured.append(settings)
         return llm
 
@@ -156,6 +156,49 @@ def test_llm_error_keeps_loop_alive(
     assert len(llm.calls) == 2
     # 失败的那一轮不进入历史
     assert llm.calls[1][1] == {"role": "user", "content": "第二次"}
+
+
+def test_reset_command_clears_the_history(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """/reset 清空对话历史，开启新会话。"""
+    llm = FakeLLM(
+        responses=[ChatResponse(content="第一轮"), ChatResponse(content="第二轮")]
+    )
+    _patch_llm(monkeypatch, llm)
+    monkeypatch.setattr("builtins.input", _make_input(["你好", "/reset", "第二个问题", "exit"]))
+
+    main_module.main(["--chat-only"])
+
+    assert len(llm.calls) == 2
+    second_messages = llm.calls[1]
+    assert [m.get("role") for m in second_messages] == ["system", "user"]
+    assert second_messages[1]["content"] == "第二个问题"
+
+    out = capsys.readouterr().out
+    assert "已重置会话" in out
+
+
+def test_quota_exceeded_is_reported_separately(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """配额超限时单独提示，并指向 /reset。"""
+    llm = FakeLLM(
+        responses=[
+            LLMQuotaExceeded("上下文过大", scope="context", limit=1, used=2),
+        ]
+    )
+    _patch_llm(monkeypatch, llm)
+    monkeypatch.setattr("builtins.input", _make_input(["你好", "exit"]))
+
+    main_module.main(["--chat-only"])
+
+    out = capsys.readouterr().out
+    assert "配额不足" in out
+    assert "/reset" in out
+    assert "LLM 调用失败" not in out
 
 
 def test_check_prints_provider_info(
