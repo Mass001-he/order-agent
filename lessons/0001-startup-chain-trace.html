@@ -1,0 +1,906 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 课：从 uv run order-agent 到"你&gt; "——启动链路逐行追踪</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<main>
+
+<div class="kicker">order-agent 启动链路 · 第 1 课</div>
+<h1>从 <code>uv run order-agent</code> 到"你&gt; "</h1>
+<p class="lede">
+  这一课把一条命令敲进终端之后、程序安静地等在 <code>你&gt; </code> 提示符上的全过程，
+  拆成 <strong>18 个节点</strong>。每个节点都给出：它在哪一行代码、返回什么、
+  解决了什么工程问题，以及<strong>真实运行时的输出长什么样</strong>。
+</p>
+
+<div class="meta">
+  <span>阅读时长 ≈ 25 分钟</span>
+  <span>配套速查表：<a href="../reference/startup-node-map.html">启动节点图</a></span>
+  <span>术语表：<a href="../reference/glossary.html">GLOSSARY</a></span>
+  <span>下一课：用户输入之后发生了什么</span>
+</div>
+
+<div class="callout key">
+  <span class="label">这一课的判据</span>
+  <p>读完你应该能<strong>不看代码</strong>说出：程序从命令行到提示符之间经过哪 18 个节点、每个节点归哪个文件；
+  拿到一段启动日志，能定位它卡在哪一段。</p>
+  <p>所有代码引用都是 <code>file:line</code> 形式，可以直接点开核对；所有终端输出都是在本机实跑采集的。</p>
+</div>
+
+<nav class="toc">
+  <strong>本节目录</strong>
+  <ol>
+    <li><a href="#anchors">先看真实输出：四个锚点</a></li>
+    <li><a href="#stage-a">阶段 A：三条命令进到 Python（节点 01–02）</a></li>
+    <li><a href="#stage-b">阶段 B：import 期——配置比 main() 更早落地（节点 03–04）</a></li>
+    <li><a href="#stage-c">阶段 C：main() 的主干分流（节点 05–10）</a></li>
+    <li><a href="#stage-d">阶段 D：_agent_session 的装配流水线（节点 11–16）</a></li>
+    <li><a href="#stage-e">阶段 E：启动就绪，与退出时的收尾（节点 17–18）</a></li>
+    <li><a href="#failures">失败分支矩阵：实测出来的三条岔路</a></li>
+    <li><a href="#quiz">检索练习</a></li>
+    <li><a href="#checklist">自测清单 · 下一课</a></li>
+  </ol>
+</nav>
+
+<h2 id="anchors">先看真实输出：四个锚点</h2>
+
+<p>先把这四段输出放在眼前。它们分别对应后面四个阶段，后面每个节点都会回到这里取证。</p>
+
+<div class="evidence">
+  <div class="evidence-head"><span>锚点 ① · 命令行接口</span><span class="src">uv run order-agent --help</span></div>
+<pre><code>usage: order-agent [-h] [--check] [--ping] [--list-tools]
+                   [--chat-only | --local-only | --mcp-only] [--provider NAME]
+                   [--model NAME] [--allow-permission PERM] [--user-id ID]
+                   [--mcp-config PATH]
+
+基于 MCP 的智能点单助手
+...
+  --mcp-config PATH     MCP 配置文件路径（默认 E:\python_project\demo\order-agent\mcp.json）</code></pre>
+</div>
+
+<div class="evidence">
+  <div class="evidence-head"><span>锚点 ② · 配置解析</span><span class="src">uv run order-agent --check</span></div>
+<pre><code>LLM provider: deepseek (model: deepseek-v4-flash, base_url: https://api.deepseek.com)</code></pre>
+</div>
+
+<div class="evidence">
+  <div class="evidence-head"><span>锚点 ③ · 工具清单</span><span class="src">uv run order-agent --list-tools</span></div>
+<pre><code>已禁用的 MCP Server（不连接、不注册）：mcd-mcp
+共挂载 10 个工具：
+  - coffee_queryShopList  permission=coffee:read risk=low effect=read source=mcp [可重试x1]
+  - coffee_searchProductForMcp  permission=coffee:read risk=low effect=read source=mcp [可重试x1]
+  - coffee_switchProduct  permission=coffee:order risk=medium effect=write source=mcp [需审批]
+  - coffee_queryProductDetailInfo  permission=coffee:read risk=low effect=read source=mcp [可重试x1]
+  - coffee_previewOrder  permission=coffee:order risk=medium effect=idempotent_write source=mcp [可重试x1]
+  - coffee_createOrder  permission=coffee:order risk=high effect=commit source=mcp [需审批, 需确认]
+  - coffee_queryOrderDetailInfo  permission=coffee:read risk=low effect=read source=mcp [可重试x1]
+  - coffee_cancelOrder  permission=coffee:order risk=high effect=write source=mcp [需审批]
+  - local_get_user_location  permission=profile:read risk=low effect=read source=local [可重试x1]
+  - local_get_drink_preference  permission=profile:read risk=low effect=read source=local [可重试x1]</code></pre>
+</div>
+
+<div class="evidence">
+  <div class="evidence-head"><span>锚点 ④ · 启动就绪</span><span class="src">uv run order-agent（喂入 exit）</span></div>
+<pre><code>已连接 provider=deepseek model=deepseek-v4-flash
+已挂载 10 个工具：coffee_queryShopList, coffee_searchProductForMcp, coffee_switchProduct, coffee_queryProductDetailInfo, coffee_previewOrder, coffee_createOrder, coffee_queryOrderDetailInfo, coffee_cancelOrder ...
+已授予权限：coffee:order, coffee:read, profile:read
+有副作用的操作会先向你确认；输入 exit 退出。
+
+你&gt; bye</code></pre>
+</div>
+
+<div class="callout insight">
+  <span class="label">读法</span>
+  <p>锚点 ④ 的最后一行是本课的<strong>终点</strong>：程序停在 <code>input("\n你&gt; ")</code> 上等你说话。
+  锚点 ③ 的 10 行工具，是启动阶段唯一真正的"产物"——它们决定了模型接下来能看到什么、能调什么。</p>
+</div>
+
+<h2 id="stage-a">阶段 A：三条命令进到 Python（节点 01–02）</h2>
+
+<div class="node" id="n01">
+  <div class="node-head"><span class="node-no">节点 01</span><h3>uv 解析项目与项目脚本</h3></div>
+  <div class="node-body">
+    <p class="sig">pyproject.toml:21-26</p>
+<pre class="code"><code>[project.scripts]
+order-agent = "order_agent.main:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,&lt;0.14.0"]
+build-backend = "uv_build"</code></pre>
+    <span class="role">它解决什么</span>
+    <p>你敲的是 <code>uv run order-agent</code>，但操作系统并不知道 <code>order-agent</code> 是什么。
+    uv 做三件事把它变成一条可执行命令：</p>
+    <ol>
+      <li><strong>认项目</strong>：从当前目录向上找 <code>pyproject.toml</code>，确定项目根；</li>
+      <li><strong>保环境</strong>：对照 <code>uv.lock</code> 确认 <code>.venv</code> 与依赖一致，不一致就同步。
+      uv 默认把项目本体以<strong>可编辑模式</strong>装进 venv——所以你改 <code>src/order_agent/</code> 里的代码，
+      下一次 <code>uv run</code> 立刻生效，不需要重装；</li>
+      <li><strong>找入口</strong>：读 <code>[project.scripts]</code>，知道 <code>order-agent</code> 这个命令
+      实际等于 <code>order_agent.main:main</code>。</li>
+    </ol>
+    <p>注意 entry point 表需要先定义构建系统（这里是 <code>uv_build</code>），否则这条声明无处落地。</p>
+    <span class="role">实测</span>
+    <div class="evidence">
+      <div class="evidence-head"><span>项目脚本生效</span><span class="src">uv run order-agent --help</span></div>
+<pre><code>usage: order-agent [-h] [--check] [--ping] [--list-tools] ...</code></pre>
+    </div>
+    <div class="callout gotcha">
+      <span class="label">排障点</span>
+      <p>如果 <code>uv run order-agent</code> 报"命令不存在"，问题在 <code>pyproject.toml</code> 的
+      <code>[project.scripts]</code> 拼写或构建后端缺失，跟业务代码无关。
+      如果报"环境被占用"（os error 32），是 Windows 上有进程锁着 <code>.venv</code> 里的 exe。</p>
+    </div>
+  </div>
+</div>
+
+<div class="node" id="n02">
+  <div class="node-head"><span class="node-no">节点 02</span><h3>控制台脚本被调用：<code>main()</code> 接手</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:517-520、main.py:587-588</p>
+<pre class="code"><code>def main(argv: list[str] | None = None) -&gt; None:
+    """order-agent 命令行入口。"""
+    _guard_console_encoding()
+    args = _build_parser().parse_args(argv)
+    ...
+
+if __name__ == "__main__":
+    main()</code></pre>
+    <span class="role">它解决什么</span>
+    <p>构建后端生成的包装器等价于 <code>import order_agent.main; order_agent.main.main()</code>。
+    入口函数签名里的 <code>argv=None</code> 是个设计选择：<code>None</code> 表示"让 argparse 自己读
+    <code>sys.argv[1:]</code>"，传列表则用于测试注入。</p>
+    <p>文件末尾的 <code>if __name__ == "__main__"</code> 只在<strong>直接</strong>
+    <code>python main.py</code> 时触发；走项目脚本时入口早已被显式调用，这条保护不会生效——
+    这正是它存在的意义：让模块既能被导入、又能被直接运行。</p>
+  </div>
+</div>
+
+<h2 id="stage-b">阶段 B：import 期——配置比 main() 更早落地（节点 03–04）</h2>
+
+<div class="callout key">
+  <span class="label">本阶段的核心洞察</span>
+  <p><code>main()</code> 还没开始跑，<code>.env</code> 就已经被读进进程了。
+  原因不在 <code>main()</code>，而在 <strong>import 链</strong>——这是本课最容易被忽略的一段。</p>
+</div>
+
+<div class="node" id="n03">
+  <div class="node-head"><span class="node-no">节点 03</span><h3>import 链把 config 拉进来，.env 当场落地</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:29 → llm/__init__.py:33 → llm/factory.py:5 → config.py:69-70</p>
+<pre class="code"><code># main.py 顶部的第一行 import
+from .agent.loop import AgentLoop
+
+# agent/loop.py 里又 import 了 llm 子包
+from ..llm.contracts import LLMProvider, Message, to_assistant_message
+
+# 导入 llm 子包会先执行 llm/__init__.py，其中：
+from .factory import build_quota, create_llm
+
+# llm/factory.py 里：
+from ..config import Settings
+
+# config.py 的模块末尾——没有任何函数包裹：
+# 导入本模块即加载 .env
+load_env_file()</code></pre>
+    <p class="sig">config.py:28-34、37-55</p>
+<pre class="code"><code>PROJECT_ROOT = Path(__file__).resolve().parents[2]   # src/order_agent/config.py 上溯两级
+ENV_FILE = PROJECT_ROOT / ".env"
+_ACTIVE_ENV_FILE: Path = ENV_FILE
+
+def load_env_file(path: Path | None = None) -&gt; bool:
+    target = path if path is not None else ENV_FILE
+    if path is None and not target.is_file():
+        target = Path.cwd() / ".env"      # 项目根没有就退到当前工作目录
+    global _ACTIVE_ENV_FILE
+    _ACTIVE_ENV_FILE = target
+    return load_dotenv(dotenv_path=target, override=True)</code></pre>
+    <span class="role">它解决什么</span>
+    <p>用<strong>字段名大写就是环境变量名</strong>这条约定，把 <code>Settings</code> 字段和
+    <code>.env</code> 里的键一一对应，不需要任何映射表。三个细节值得记住：</p>
+    <ul>
+      <li><code>override=True</code>：<code>.env</code> 的值<strong>覆盖</strong>进程里已有的同名环境变量。
+      换句话说 <code>.env</code> 优先级最高；</li>
+      <li><code>parents[2]</code>：从 <code>src/order_agent/config.py</code> 上溯两级正好是项目根，
+      所以从任何子目录启动都能找到同一个 <code>.env</code>；</li>
+      <li><code>_ACTIVE_ENV_FILE</code>：记录"这次实际加载的是哪个文件"，
+      运行中改这个文件才能被<strong>禁用名单轮询</strong>感知到（<code>ToolChain.refresh</code> 后面会用到）。</li>
+    </ul>
+    <span class="role">实测</span>
+    <div class="evidence">
+      <div class="evidence-head"><span>只导入 config，配置就已经生效</span><span class="src">uv run python -c "import order_agent.config as c; print(c.active_env_file()); print(c.get_settings().provider)"</span></div>
+<pre><code>ENV_FILE = E:\python_project\demo\order-agent\.env
+PROVIDER = deepseek</code></pre>
+    </div>
+    <div class="callout insight">
+      <span class="label">为什么这件事值得记住</span>
+      <p>因为它决定了<strong>配置在什么时刻可用</strong>。任何在 import 期就读取配置的模块，
+      都拿到的是同一份数据；而任何在运行期读 <code>os.environ</code> 的代码，
+      看到的可能已经被 <code>load_dotenv</code> 覆盖过的值。想验证某个配置到底来自哪里，
+      就得知道这条时间线。</p>
+    </div>
+  </div>
+</div>
+
+<div class="node" id="n04">
+  <div class="node-head"><span class="node-no">节点 04</span><h3>import 链同时拉起重依赖：MCP SDK、httpx2、jsonschema</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:51 → mcp/connection.py:23-24 → mcp/setup.py:17-20</p>
+<pre class="code"><code># main.py
+from .mcp.connection import DEFAULT_CONFIG_PATH
+
+# mcp/connection.py —— 仅仅为了一个默认路径，却拖进了整个 MCP 客户端
+from mcp import ClientSession
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+# mcp/setup.py
+import jsonschema</code></pre>
+    <span class="role">它解决什么</span>
+    <p>这不是 bug，是<strong>代价</strong>：只要 <code>main.py</code> 被导入，MCP SDK 与 httpx2 就已经进内存了。
+    即使你只跑 <code>--check</code>（根本不连 MCP），这些 import 的成本照样付。</p>
+    <p>本机实测的依赖版本：<code>mcp 2.3.0</code> / <code>httpx2 2.18.1</code> / <code>pydantic 2.14.4</code>。</p>
+    <div class="callout gotcha">
+      <span class="label">改代码时的连带影响</span>
+      <p>把 <code>DEFAULT_CONFIG_PATH</code> 从 <code>mcp/connection.py</code> 挪到别处，
+      或者让 <code>mcp/connection.py</code> 不再 import MCP SDK，
+      都会改变 import 链、进而改变<strong>配置被加载的时刻</strong>——因为 <code>config.py</code>
+      正是被这条链间接拉进来的。挪动 import 可能悄悄改变行为顺序。</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="stage-c">阶段 C：main() 的主干分流（节点 05–10）</h2>
+
+<div class="node" id="n05">
+  <div class="node-head"><span class="node-no">节点 05</span><h3>_guard_console_encoding()：让控制台不要被字符搞崩</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:169-183</p>
+<pre class="code"><code>def _guard_console_encoding() -&gt; None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (OSError, ValueError):
+            pass</code></pre>
+    <span class="role">它解决什么</span>
+    <p>Windows 控制台默认 GBK，而远端 MCP 工具的描述里可能有 <code>⚠</code> 这类符号。
+    一次 <code>print</code> 就能抛 <code>UnicodeEncodeError</code>，把整个会话带崩。
+    这里把"编码失败"降级成"打印替换字符"，代价是两三个字符，收益是会话不会因为一条描述死掉。</p>
+    <p>它排在<strong>所有输出之前</strong>——包括 argparse 的帮助文本。所以哪怕只是 <code>--help</code>，
+    这道防护也已经生效。</p>
+  </div>
+</div>
+
+<div class="node" id="n06">
+  <div class="node-head"><span class="node-no">节点 06</span><h3>argparse 解析参数：四种运行模式在这里定下来</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:67-140（互斥组在 90-108）</p>
+<pre class="code"><code>modes = parser.add_mutually_exclusive_group()
+modes.add_argument("--chat-only", action="store_true", dest="chat_only", ...)
+modes.add_argument("--local-only", action="store_true", dest="local_only", ...)
+modes.add_argument("--mcp-only",  action="store_true", dest="mcp_only", ...)</code></pre>
+    <span class="role">它解决什么</span>
+    <p>互斥组保证"纯对话 / 只本地 / 只远端"三者不能同时出现——它们描述的是三份不同的工具集合，
+    同时指定在语义上自相矛盾，argparse 直接报错退出，而不是留给你在后面写 if 兜底。</p>
+    <p>另外三个参数值得单独记：<code>--provider</code> / <code>--model</code>（临时切换，不写回 <code>.env</code>）、
+    <code>--allow-permission</code>（可重复）、<code>--mcp-config</code>（默认指向项目根的 <code>mcp.json</code>）。</p>
+    <span class="role">实测</span>
+    <div class="evidence">
+      <div class="evidence-head"><span>互斥组与默认值</span><span class="src">uv run order-agent --help</span></div>
+<pre><code>  --chat-only           纯对话模式，不接任何工具
+  --local-only          只挂载本地工具，不连 MCP
+  --mcp-only            只连接 MCP 工具，不挂本地工具
+  --mcp-config PATH     MCP 配置文件路径（默认 E:\python_project\demo\order-agent\mcp.json）</code></pre>
+    </div>
+  </div>
+</div>
+
+<div class="node" id="n07">
+  <div class="node-head"><span class="node-no">节点 07</span><h3>get_settings()：进程内的配置快照</h3></div>
+  <div class="node-body">
+    <p class="sig">config.py:202-205（构造在 155-168）</p>
+<pre class="code"><code>@lru_cache(maxsize=1)
+def get_settings() -&gt; Settings:
+    """返回进程内缓存的 Settings。"""
+    return Settings.from_env()
+
+# from_env 内部：字段名大写 = 环境变量名
+for name in cls.model_fields:
+    raw = os.getenv(name.upper())
+    if raw is None:
+        continue
+    values[name] = raw
+return cls(**values)</code></pre>
+    <span class="role">它解决什么</span>
+    <p>三个决定：</p>
+    <ul>
+      <li><strong>字段名大写即变量名</strong>：<code>deepseek_api_key</code> ↔ <code>DEEPSEEK_API_KEY</code>。
+      加一个新配置项只需在 <code>Settings</code> 上加字段，不用改任何映射代码；</li>
+      <li><strong>类型由 pydantic 兜底</strong>：<code>llm_max_retries: int = 2</code> 收到 <code>"3"</code> 会被自动转成整数，
+      收到 <code>"abc"</code> 会在构造时直接报错，而不是留到运行时才炸；</li>
+      <li><strong><code>lru_cache(maxsize=1)</code></strong>：整个进程只构造一次 <code>Settings</code>。
+      这让它成为一份<strong>配置快照</strong>——运行中改 <code>.env</code> 不会让它自动更新
+      （唯一例外是 <code>MCP_DISABLED_SERVERS</code>，它走文件轮询而不是环境变量，见节点 15 之后的 <code>ToolChain.refresh</code>）。</li>
+    </ul>
+    <div class="callout gotcha">
+      <span class="label">由此产生的两条纪律</span>
+      <p>其一：改 <code>.env</code> 里的 <code>LLM_PROVIDER</code> 后必须重启进程才生效；
+      其二：需要运行期生效的配置（禁用名单）必须走"读文件"而不是"读环境变量"的路径。</p>
+    </div>
+  </div>
+</div>
+
+<div class="node" id="n08">
+  <div class="node-head"><span class="node-no">节点 08</span><h3>_apply_overrides()：命令行临时覆盖，不写回 .env</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:143-166</p>
+<pre class="code"><code>if provider:
+    target = provider.strip().lower()
+    if target not in SUPPORTED_PROVIDERS:
+        raise ValueError(f"未知的 provider={provider!r}，可选值：{' / '.join(SUPPORTED_PROVIDERS)}")
+    updates["llm_provider"] = target
+
+if model:
+    updates[f"{target}_model"] = model
+
+if not updates:
+    return settings
+return settings.model_copy(update=updates)</code></pre>
+    <span class="role">它解决什么</span>
+    <p><code>model_copy(update=...)</code> 返回的是<strong>新对象</strong>，原对象不动。
+    也就是说"临时切换"在内存里生效，磁盘上的 <code>.env</code> 一个字节都不会变。</p>
+    <p>注意 <code>--model</code> 依赖 <code>--provider</code> 的结果：不给 <code>--provider</code> 时，
+    <code>target</code> 取自当前配置的 provider，即 <code>{provider}_model</code>。
+    这就是"换模型"必须搭配"换 provider"时才生效的原因。</p>
+    <span class="role">实测</span>
+    <div class="evidence">
+      <div class="evidence-head"><span>配置解析结果</span><span class="src">uv run order-agent --check</span></div>
+<pre><code>LLM provider: deepseek (model: deepseek-v4-flash, base_url: https://api.deepseek.com)</code></pre>
+    </div>
+  </div>
+</div>
+
+<div class="node" id="n09">
+  <div class="node-head"><span class="node-no">节点 09</span><h3>模式判定与三份输入合并</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:506-514、535-537</p>
+<pre class="code"><code>def _resolve_modes(args) -&gt; tuple[bool, bool]:
+    """按命令行参数算出 (是否挂本地工具, 是否连 MCP)。"""
+    if args.chat_only:  return False, False
+    if args.local_only: return True, False
+    if args.mcp_only:   return False, True
+    return True, True          # 默认：本地 + 远端
+
+include_local, include_mcp = _resolve_modes(args)
+allowlist = merge_allowlists(args.allow_permission, settings.agent_permissions)
+disabled_servers = parse_disabled_servers(settings.mcp_disabled_servers)
+user_id = args.user_id or settings.agent_user_id</code></pre>
+    <p class="sig">permissions.py:112-114 —— 命令行优先</p>
+<pre class="code"><code>if cli_allowlist:
+    return frozenset(item.strip() for item in cli_allowlist if item.strip())
+return parse_allowlist(env_allowlist)</code></pre>
+    <span class="role">它解决什么</span>
+    <p>三个布尔量从这里开始贯穿全流程：<code>include_local</code> 决定要不要挂本地画像工具，
+    <code>include_mcp</code> 决定要不要连远端——它们同时决定了<strong>失败时能不能降级</strong>
+    （节点 14 会看到 <code>degrade_on_mcp_failure=include_local</code>）。</p>
+    <p>权限白名单的合并规则是"命令行一旦给了，就完全不看环境变量"，而不是两者取并集——
+    这让命令行始终是更严格的那一层。</p>
+  </div>
+</div>
+
+<div class="node" id="n10">
+  <div class="node-head"><span class="node-no">节点 10</span><h3>logging 初始化 + asyncio.run()：整个会话共用一个事件循环</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:565-580</p>
+<pre class="code"><code>logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+# httpx 的 INFO 日志会把每次请求都打出来，对交互式对话太吵
+for noisy in ("httpx", "httpx2", "httpcore"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
+
+try:
+    asyncio.run(_agent_session(settings, include_local=..., include_mcp=..., ...))
+except (ConfigurationError, ValueError, NotImplementedError) as exc:
+    print(f"配置错误: {exc}")
+except Exception as exc:
+    print(f"运行失败: {exc}")</code></pre>
+    <span class="role">它解决什么</span>
+    <p>三件事，一件比一件隐蔽：</p>
+    <ol>
+      <li><strong>降噪</strong>：把 httpx 系日志压到 WARNING，否则每个 HTTP 请求都会打一行，
+      和模型的回答混在一起；</li>
+      <li><strong>唯一入口</strong>：<code>asyncio.run()</code> 新建事件循环、跑完协程、关闭循环。
+      整个会话——MCP 连接、LLM 请求、工具执行——都跑在这<strong>同一个循环</strong>里，
+      所以一次 <code>asyncio.run</code> 就能撑起整个交互过程；</li>
+      <li><strong>错误分层</strong>：配置类错误（缺 API key、provider 拼错）打印"配置错误"，
+      其他异常打印"运行失败"，都<strong>不打印堆栈</strong>——这是 CLI 入口的体面。</li>
+    </ol>
+    <p>由于 <code>asyncio.run</code> 结束后会关闭循环，任何"需要一直活着"的东西（HTTP 连接池、MCP 会话）
+    都必须在<strong>协程内部</strong>创建和关闭——这就是节点 14 用 <code>async with</code> 的原因。</p>
+  </div>
+</div>
+
+<h2 id="stage-d">阶段 D：_agent_session 的装配流水线（节点 11–16）</h2>
+
+<p>从这里开始，代码进入 <code>async</code> 世界。<code>_agent_session</code> 是启动的真正流水线，
+它按<strong>装配顺序</strong>产出三样东西：一个 LLM 客户端、一条工具链、一个 <code>AgentLoop</code>。</p>
+
+<div class="node" id="n11">
+  <div class="node-head"><span class="node-no">节点 11</span><h3>resolve_llm()：三元组与缺 key 的早失败</h3></div>
+  <div class="node-body">
+    <p class="sig">config.py:175-199</p>
+<pre class="code"><code>provider = self.provider
+if provider not in SUPPORTED_PROVIDERS:
+    raise ValueError(f"未知的 LLM_PROVIDER={self.llm_provider!r}，可选值：...")
+
+api_key = getattr(self, f"{provider}_api_key")
+base_url = getattr(self, f"{provider}_base_url")
+model = getattr(self, f"{provider}_model")
+
+if not api_key or not api_key.strip():
+    raise ConfigurationError(f"LLM_PROVIDER={provider} 但未设置 {provider.upper()}_API_KEY，请在 .env 中填写")
+
+return api_key, base_url, model</code></pre>
+    <span class="role">它解决什么</span>
+    <p>用 <code>getattr</code> 按 provider 名动态取三个字段，于是"加一个新厂商"只要在
+    <code>Settings</code> 上加三个字段，不必改任何分支。</p>
+    <p>缺 key 时在<strong>装配阶段</strong>就失败，而不是等到第一次对话——那时用户已经等了很久，
+    才知道自己没配 token。</p>
+  </div>
+</div>
+
+<div class="node" id="n12">
+  <div class="node-head"><span class="node-no">节点 12</span><h3>_load_specs()：mcp.json → ServerSpec</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:276-296 → mcp/config.py:210-250</p>
+<pre class="code"><code>target = Path(path)
+if not target.is_file():
+    raise RuntimeError(f"MCP 配置文件不存在: {target}")
+
+# utf-8-sig：兼容 Windows 下被编辑器写成带 BOM 的 JSON
+raw_text = target.read_text(encoding="utf-8-sig")
+document = json.loads(raw_text)
+servers = document.get("mcpServers")
+if not servers or not isinstance(servers, Mapping):
+    raise RuntimeError(f"MCP 配置文件缺少非空的 mcpServers 节点: {target}")
+
+for server_name, server_config in servers.items():
+    specs.append(_build_spec(name, server_config))</code></pre>
+    <p class="sig">mcp/config.py:182-207 —— 单个 Server 的规范化</p>
+<pre class="code"><code>_normalize_type(raw.get("type"), server_name)     # 只允许 streamable-http / http
+url = raw.get("url")                                   # 必须是非空字符串
+headers = _parse_headers(raw.get("headers"), server_name)
+headers = {key: _expand_env(value) for key, value in headers.items()}
+profile = _profile_for(server_name)
+return ServerSpec(name=..., url=_expand_env(url.strip()), headers=headers,
+                  prefix=profile["prefix"], api=profile["api"],
+                  dependency=profile["dependency"], max_chars=profile["max_chars"],
+                  enabled=_parse_enabled(raw.get("enabled"), server_name))</code></pre>
+    <span class="role">它解决什么</span>
+    <p>把一份"什么都能写的" JSON 收敛成<strong>类型严格</strong>的 <code>ServerSpec</code>。
+    四件事必须理解：</p>
+    <ul>
+      <li><strong>${VAR} 展开</strong>（<code>_expand_env</code>）：<code>"${LUCKIN_TOKEN}"</code> 用环境变量替换。
+      因为 <code>.env</code> 在 import 期已加载（节点 03），这里能直接拿到 token；
+      未定义的变量<strong>保留原样</strong>，不会静默变成空串——宁可连不上，也别用错 token。</li>
+      <li><strong>画像表</strong>（<code>_profile_for</code>）：已知 Server（<code>my-coffee</code> / <code>mcd-mcp</code>）
+      从表里取前缀、协议族、依赖名、体积上限；未知 Server 走中性默认值，<strong>不报错</strong>——
+      加新 Server 不用改这张表也能先跑起来；</li>
+      <li><strong>enabled 的字符串陷阱</strong>：<code>"false"</code> 这种字符串如果直接 <code>bool(raw)</code>
+      会被判成 True，禁用悄悄失效，所以单独解析；</li>
+      <li><strong>环境变量只能"额外禁用"</strong>（<code>apply_disabled_servers</code>）：
+      <code>MCP_DISABLED_SERVERS</code> 可以把 <code>mcp.json</code> 里启用的 Server 关掉，
+      但没法反过来把 <code>enabled: false</code> 的 Server 打开。</li>
+    </ul>
+    <span class="role">实测</span>
+    <div class="evidence">
+      <div class="evidence-head"><span>配置文件里的禁用开关生效</span><span class="src">uv run order-agent --list-tools</span></div>
+<pre><code>已禁用的 MCP Server（不连接、不注册）：mcd-mcp</code></pre>
+    </div>
+    <p class="sig">mcp.json（项目根）</p>
+<pre class="code"><code>{
+  "mcpServers": {
+    "my-coffee": {
+      "type": "streamable-http",
+      "url": "${LUCKIN_MCP_URL}",
+      "headers": { "Authorization": "Bearer ${LUCKIN_TOKEN}" }
+    },
+    "mcd-mcp": {
+      "type": "streamable-http",
+      "url": "${MCD_MCP_URL}",
+      "headers": { "Authorization": "Bearer ${MCD_TOKEN}" },
+      "enabled": false
+    }
+  }
+}</code></pre>
+  </div>
+</div>
+
+<div class="node" id="n13">
+  <div class="node-head"><span class="node-no">节点 13</span><h3>build_quota() + create_llm()：网关包住适配器</h3></div>
+  <div class="node-body">
+    <p class="sig">llm/factory.py:13-36、75-84</p>
+<pre class="code"><code>active_quota = quota if quota is not None else build_quota(settings)
+
+# deepseek / openai / qwen / ollama 均为 OpenAI 兼容协议
+base = OpenAICompatibleProvider(
+    base_url, api_key, model, timeout=active_quota.retry_policy.timeout_s,
+)
+return RetryingProvider(base, active_quota)</code></pre>
+    <p class="sig">llm/providers/openai_compat.py:57-64 —— 注意：这里不发请求</p>
+<pre class="code"><code>self._client = httpx.AsyncClient(
+    timeout=timeout,
+    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+    transport=transport,
+)</code></pre>
+    <span class="role">它解决什么</span>
+    <p>两层结构：<code>OpenAICompatibleProvider</code> 只负责"发一次请求 + 翻译响应/异常"，
+    <code>RetryingProvider</code> 是<strong>全项目唯一的 LLM 重试决策点</strong>。
+    业务代码拿到的永远是标准 <code>LLMProvider</code> 协议，换厂商只动适配器。</p>
+    <p>构造函数只是<strong>建了一个还没发过请求的 HTTP 客户端</strong>。
+    这就是"启动阶段不碰模型"的技术原因：创建客户端不产生任何网络流量。</p>
+    <p>配额账本也在这一步建好（重试次数 2 / 会话总预算 8 / 退避 0.5s / 总时长 45s / 单次超时 20s；
+    token 上限 4096 输出、60000 上下文、120000 每轮、500000 每会话），
+    它同时被 <code>AgentLoop</code> 和 <code>RetryingProvider</code> 持有——一份账本，两个视角。</p>
+  </div>
+</div>
+
+<div class="node" id="n14">
+  <div class="node-head"><span class="node-no">节点 14</span><h3>toolchain_session()：连接 MCP，并在整个会话期间保持它活着</h3></div>
+  <div class="node-body">
+    <p class="sig">toolchain.py:329-348</p>
+<pre class="code"><code>async with AsyncExitStack() as stack:
+    if include_mcp and specs:
+        try:
+            servers = list(
+                await stack.enter_async_context(connect_servers(specs, connector=connector))
+            )
+        except Exception as exc:
+            if not degrade_on_mcp_failure:
+                raise
+            notice(f"MCP 连接失败：{exc}（本次降级为只用本地工具）")
+    elif include_mcp:
+        notice("没有配置任何 MCP Server，本次只用本地工具。")</code></pre>
+    <p class="sig">mcp/connection.py:69-92 —— 单台 Server 的连接四步</p>
+<pre class="code"><code>http_client = await stack.enter_async_context(
+    create_mcp_http_client(headers=dict(spec.headers))      # ① 带鉴权头的 HTTP 客户端
+)
+read_stream, write_stream = await stack.enter_async_context(
+    streamable_http_client(spec.url, http_client=http_client)  # ② Streamable HTTP 传输
+)
+session = await stack.enter_async_context(ClientSession(read_stream, write_stream))  # ③ MCP 会话
+await session.initialize()                                   # ④ 握手
+tools = tuple((await session.list_tools()).tools)             # ⑤ 拉工具清单
+return DiscoveredServer(spec=spec, client=session, tools=tools)</code></pre>
+    <span class="role">它解决什么</span>
+    <ul>
+      <li><strong>连接必须活到整轮对话结束</strong>：所以用 <code>AsyncExitStack</code> 把所有资源
+      压进一个栈，<code>async with</code> 退出时按相反顺序统一释放。
+      如果在 <code>connect_servers()</code> 返回后就断开，中途的工具调用必然失败；</li>
+      <li><strong>headers 走自定义 http_client</strong>：MCP SDK 的传输层不直接收 headers，
+      只能自己造客户端传进去——这就是 <code>Authorization: Bearer ${LUCKIN_TOKEN}</code> 生效的地方；</li>
+      <li><strong>单台失败不拖垮全部</strong>：<code>connect_servers</code> 逐台 try，
+      失败只记日志、<code>continue</code>；全部失败才抛 <code>RuntimeError</code>；</li>
+      <li><strong>降级开关</strong>：<code>degrade_on_mcp_failure=include_local</code>——
+      默认模式有本地工具可兜底，所以降级继续；<code>--mcp-only</code> 时没有兜底，
+      直接把错误抛给顶层。</li>
+    </ul>
+    <div class="callout gotcha">
+      <span class="label">真实踩过的坑：CancelledError</span>
+      <p>远端断连时，MCP SDK 抛的是 <code>asyncio.CancelledError</code>，
+      而它<strong>不是</strong> <code>Exception</code> 的子类——只写 <code>except Exception</code> 会漏掉它，
+      一台 Server 抖动就能带崩整个进程。所以 <code>connection.py:131-138</code> 单独捕获它，
+      并用 <code>is_internal_cancellation()</code> 区分"SDK 内部取消"与"用户真的按了 Ctrl+C"。</p>
+    </div>
+    <div class="callout insight">
+      <span class="label">协议前沿（值得知道，但不影响你改代码）</span>
+      <p>MCP 规范 <code>2026-07-28</code> 起把 <code>initialize</code> 握手归为 <strong>legacy</strong> 路径：
+      modern 版本每个请求自带 <code>_meta</code>，不再有握手阶段。
+      本项目调用的 <code>session.initialize()</code> 走的是 legacy 握手，
+      对支持双栈的服务端仍然可用；将来升级 SDK 时这是一处要盯的兼容点。</p>
+    </div>
+  </div>
+</div>
+
+<div class="node" id="n15">
+  <div class="node-head"><span class="node-no">节点 15</span><h3>build_toolchain()：从"一堆工具"到"一条可对话的工具链"</h3></div>
+  <div class="node-body">
+    <p class="sig">toolchain.py:185-288</p>
+<pre class="code"><code>if discovered:                                   # ① 远端工具 → 注册表
+    mcp_registry, mcp_routes, mcp_healthy = build_registry(discovered, denied_tools=denied_tools)
+    registry = mcp_registry
+    routes.update(mcp_routes)
+    healthy.update(mcp_healthy)
+    candidates.extend(registry.get(name, version) for name, version in mcp_routes.items())
+
+if include_local:                                # ② 本地工具
+    for tool in build_local_tools():
+        if tool.name in routes:
+            logger.warning("工具名冲突，跳过本地工具: %s", tool.name)
+            continue
+        registry.register(tool)
+        routes[tool.name] = tool.version
+        healthy.add(LOCAL_DEPENDENCY)
+        candidates.append(tool)
+
+denied_names = {tool.name for tool in candidates if tool.policy.denied}
+if denied_names:                                # ③ 黑名单摘除
+    routes = {n: v for n, v in routes.items() if n not in denied_names}
+    candidates = [t for t in candidates if t.name not in denied_names]
+
+grants = resolve_grants(candidates, allowlist)  # ④ 权限授予
+final_routes = {n: v for n, v in routes.items() if n in set(grants.mounted_names)}
+enabled = {name: True for name in final_routes}
+
+snapshot = registry.snapshot(final_routes, enabled)      # ⑤ 模型可见的工具快照
+runtime = ToolRuntime(enabled, healthy_dependencies=healthy)  # ⑥ 运行时
+context = ExecutionContext(user_id=..., tenant_id=..., permissions=grants.permissions)</code></pre>
+    <span class="role">⑤ 里的"快照"与⑥ 里的"存引用"是全项目最关键的两个设计</span>
+    <ul>
+      <li><strong>快照只装"该给模型看的"</strong>：被黑名单拉黑的、被白名单摘掉的，根本不进快照。
+      模型看不见的工具，它就不会去调——这比"调了再拒绝"省一轮往返，也更安全；</li>
+      <li><strong>运行时存引用不拷贝</strong>（<code>executor.py:63-69</code>）：
+      <code>ToolRuntime.__init__</code> 明确注释"存引用、不拷贝"，这样运行中关掉某个工具，
+      闸门 3 下一次立刻能拦下（防 TOCTOU）。</li>
+    </ul>
+    <span class="role">远端工具的三个加工步骤</span>
+    <p class="sig">mcp/setup.py:494-519 + normalize.py:42-55</p>
+<pre class="code"><code>name = provider_tool_name(spec.prefix, remote_name)   # coffee_queryShopList
+remote_policy = _policy_for(spec, remote_name)              # 查策略表，查不到按名字推断
+
+policy = ToolPolicy(
+    effect=remote_policy.effect,
+    risk=remote_policy.risk,
+    permission=remote_policy.permission,
+    denied=_is_denied(remote_name, denied_tools),
+    requires_confirmation=remote_policy.requires_confirmation,
+    timeout_s=MCP_TIMEOUT_S,
+    dependencies=(spec.dependency,),
+)
+
+# provider_tool_name：只把非法字符换成下划线，camelCase 原样保留
+safe_prefix = _NAME_SAFE.sub("_", prefix.strip())
+safe_remote = _NAME_SAFE.sub("_", remote_name.strip())
+return f"{safe_prefix}_{safe_remote}"[:MAX_TOOL_NAME_LENGTH]</code></pre>
+    <p><code>_policy_for</code> 的三层兜底值得记住：<strong>策略表命中 → 按名字推断 → fail-closed</strong>。
+    推断不出来就"无权限 + 高风险 + 不可判定副作用 + 强制确认"，宁可麻烦用户也不放行。</p>
+    <span class="role">实测</span>
+    <div class="evidence">
+      <div class="evidence-head"><span>策略表如何变成 --list-tools 的输出</span><span class="src">uv run order-agent --list-tools</span></div>
+<pre><code>  - coffee_queryShopList  permission=coffee:read risk=low effect=read source=mcp [可重试x1]
+  - coffee_previewOrder  permission=coffee:order risk=medium effect=idempotent_write source=mcp [可重试x1]
+  - coffee_createOrder  permission=coffee:order risk=high effect=commit source=mcp [需审批, 需确认]</code></pre>
+    </div>
+    <p class="sig">runtime/policy.py:54-60 —— 重试次数只有这一个来源</p>
+<pre class="code"><code>_MAX_RETRIES_BY_EFFECT: dict[Effect, int] = {
+    "read": 1, "idempotent_write": 1, "write": 0, "commit": 0, "unknown": 0,
+}</code></pre>
+    <p>所以 <code>createOrder</code>（effect=<code>commit</code>）显示"可重试x0"（即没有重试），
+    <code>previewOrder</code>（<code>idempotent_write</code>）才是 x1。
+    <strong>非幂等的写操作永远只执行一次</strong>——重放会重复下单。</p>
+  </div>
+</div>
+
+<div class="node" id="n16">
+  <div class="node-head"><span class="node-no">节点 16</span><h3>AgentLoop 装配：把模型、工具、策略、闸门接在一起</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:427-438 → agent/loop.py:83-140</p>
+<pre class="code"><code>agent = AgentLoop(
+    llm,                    # 模型访问端口
+    chain.snapshot,         # 模型可见的工具快照
+    chain.runtime,          # 工具运行时（八道闸门 + 执行）
+    chain.context,          # 执行上下文（用户、租户、已授予权限）
+    model=model,
+    approver=_make_approver(),    # 高风险工具的人工审批
+    confirmer=_make_confirmer(),   # 不可逆操作的用户确认
+    snapshot_provider=chain.refresh,  # 每轮取最新快照（支持运行中禁用）
+    quota=quota,                   # 会话级配额账本
+    call_retry_budget=settings.agent_call_retry_budget,
+)</code></pre>
+    <span class="role">它解决什么</span>
+    <ul>
+      <li><code>approver</code> 与 <code>confirmer</code> 是<strong>两条独立通道</strong>：
+      前者是系统侧的一次性凭证，后者是用户当场点头。它们都由 <code>_make_gate()</code> 造出来，
+      交互形式相同（<code>y/N</code>），语义不同；</li>
+      <li><code>snapshot_provider=chain.refresh</code> 是一根<strong>热更新线</strong>：
+      每轮对话前都会重新检查 <code>.env</code> 的禁用名单，变了就重建快照，
+      被禁的工具从模型可见范围里消失（已有连接不重连）；</li>
+      <li>构造时会校验模型名：既没显式传 <code>model</code>，客户端又没有 <code>model</code> 属性就直接报错。</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="stage-e">阶段 E：启动就绪，与退出时的收尾（节点 17–18）</h2>
+
+<div class="node" id="n17">
+  <div class="node-head"><span class="node-no">节点 17</span><h3>_print_banner()：把本次会话的形状告诉用户</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:332-346、64</p>
+<pre class="code"><code>names = chain.tool_names
+shown = list(names[:BANNER_TOOL_LIMIT])      # BANNER_TOOL_LIMIT = 8
+suffix = " ..." if len(names) &gt; BANNER_TOOL_LIMIT else ""
+
+print(f"已连接 provider={settings.provider} model={model}")
+print(f"已挂载 {len(names)} 个工具：{', '.join(shown)}{suffix}")
+print(f"已授予权限：{', '.join(sorted(chain.permissions)) or '（无）'}")
+if chain.grants.denied:
+    print(f"因权限白名单被摘除 {len(chain.grants.denied)} 个工具（用 --list-tools 查看完整清单）")
+print("有副作用的操作会先向你确认；输入 exit 退出。")</code></pre>
+    <span class="role">它解决什么</span>
+    <p>banner 是启动阶段<strong>唯一面向用户的产出</strong>，也是排障时最值钱的一行：
+    它同时告诉你 provider、模型、挂了几个工具、授了哪些权限、被摘了几个。
+    工具超过 8 个只显示前 8 个并加省略号——完整清单用 <code>--list-tools</code>。</p>
+    <span class="role">实测</span>
+    <div class="evidence">
+      <div class="evidence-head"><span>banner 与提示符</span><span class="src">uv run order-agent</span></div>
+<pre><code>已连接 provider=deepseek model=deepseek-v4-flash
+已挂载 10 个工具：coffee_queryShopList, coffee_searchProductForMcp, coffee_switchProduct, coffee_queryProductDetailInfo, coffee_previewOrder, coffee_createOrder, coffee_queryOrderDetailInfo, coffee_cancelOrder ...
+已授予权限：coffee:order, coffee:read, profile:read
+有副作用的操作会先向你确认；输入 exit 退出。
+
+你&gt; </code></pre>
+    </div>
+  </div>
+</div>
+
+<div class="node" id="n18">
+  <div class="node-head"><span class="node-no">节点 18</span><h3>_repl()：阻塞在 input() —— 启动到此结束</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:349-353</p>
+<pre class="code"><code>async def _repl(agent: AgentLoop) -&gt; None:
+    """跑交互式对话循环。"""
+    while True:
+        try:
+            user_input = input("\n你&gt; ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break</code></pre>
+    <span class="role">它解决什么</span>
+    <p><code>input()</code> 是<strong>阻塞</strong>调用：它把线程停在读标准输入上。
+    在 asyncio 里这意味着事件循环被占住、MCP 的心跳也停了——但这个 CLI 是单线程单会话，
+    本来就只在"等用户说话"时才无事可做，所以这不是问题。</p>
+    <p>退出路径有三条：输入 <code>exit</code>/<code>quit</code>/<code>q</code>；EOF（管道结束）；Ctrl+C。
+    异常统一在 <code>_repl</code> 里转成 <code>break</code>，所以三种退出方式都会走到
+    <code>finally: await llm.aclose()</code>（关 HTTP 客户端），
+    然后退出 <code>async with toolchain_session(...)</code>——<code>AsyncExitStack</code> 关闭 MCP 会话与连接。
+    最后打印 <code>bye</code>。</p>
+    <div class="callout insight">
+      <span class="label">本课的终点</span>
+      <p>到这里，18 个节点全部走完：命令 → import → 配置 → 分流 → 装配 → 工具链 → AgentLoop → banner → 提示符。
+      接下来发生的每一件事都属于<strong>执行阶段</strong>，是下一课的内容。</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="failures">失败分支矩阵：实测出来的三条岔路</h2>
+
+<p>同一条命令，因为外部世界不同，会在三个地方走出岔路。下面每一行都是<strong>本机实测</strong>的结果。</p>
+
+<table class="matrix">
+  <thead>
+    <tr><th>岔路</th><th>触发条件</th><th>代码位置</th><th>用户看到什么</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>MCP 全部连不上</td>
+      <td>网络不通 / token 失效 / 远端超时</td>
+      <td>connection.py:146-149 → toolchain.py:342-345</td>
+      <td><code>[提示] MCP 连接失败：…（本次降级为只用本地工具）</code>，随后只挂载 2 个本地工具，程序照常进入对话</td>
+    </tr>
+    <tr>
+      <td>MCP 配置非法</td>
+      <td>mcp.json 不存在 / 缺 mcpServers / type 不支持</td>
+      <td>mcp/config.py:210-250 → main.py:402-406</td>
+      <td>默认模式：提示"降级为只用本地工具"；<code>--mcp-only</code>：打印"配置错误"并退出</td>
+    </tr>
+    <tr>
+      <td>LLM 配置缺失</td>
+      <td>没配 <code>{PROVIDER}_API_KEY</code></td>
+      <td>config.py:193-197 → main.py:581-582</td>
+      <td><code>配置错误: LLM_PROVIDER=deepseek 但未设置 DEEPSEEK_API_KEY，请在 .env 中填写</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout gotcha">
+  <span class="label">实测到的降级现场（网络抖动时）</span>
+  <p>同一条 <code>--list-tools</code> 命令，第一次跑出现完整异常栈（<code>httpx2.ConnectTimeout</code>
+  → 包装成 <code>CancelledError</code> → SDK 内部取消判定 → 单台跳过 → 全挂抛
+  <code>RuntimeError</code> → 降级），第二次跑就正常挂载 10 个工具。</p>
+  <p>读日志时按这个顺序抓：<code>mcp_connect_failed server=…</code>（哪台挂了）
+  → <code>mcp cleanup failed</code>（清理阶段的异常，被 <code>_QuietAsyncExitStack</code> 吞掉并记日志）
+  → <code>[提示] MCP 连接失败：…</code>（降级生效）。</p>
+</div>
+
+<h2 id="quiz">检索练习</h2>
+
+<p>先合上课本，凭记忆作答。答错就回到对应节点重读——<strong>提取练习比重读更能固化记忆</strong>。</p>
+
+<div class="quiz"
+     data-question="配置文件 .env 是在什么时候被读进进程的？"
+     data-options="main() 开头第一行|导入 config 模块时|首次调用 get_settings 时|连接 MCP 之前"
+     data-answer="1"
+     data-explain="config.py 第 70 行的 load_env_file() 是模块级语句，import 链一旦把 config 拉进来，.env 就已经写进 os.environ 了——早于 main()。"></div>
+
+<div class="quiz"
+     data-question="get_settings() 上的 lru_cache 意味着什么？"
+     data-options="每次调用都重新读 .env|进程内只构造一次 Settings|每次调用都写回 .env|每轮对话后缓存失效"
+     data-answer="1"
+     data-explain="lru_cache(maxsize=1) 让 Settings 成为进程内的配置快照：改 .env 不会让它自动更新。"></div>
+
+<div class="quiz"
+     data-question="远端 MCP Server 全部连接失败时，默认模式会怎样？"
+     data-options="立即退出并打印配置错误|降级为只用本地工具继续|重试三次后强制退出|自动切到纯对话模式"
+     data-answer="1"
+     data-explain="degrade_on_mcp_failure=include_local，默认模式有本地工具兜底，所以降级继续跑；--mcp-only 时没有兜底才会抛错。"></div>
+
+<div class="quiz"
+     data-question="ToolRuntime 保存 enabled 字典时，为什么存引用而不是拷贝？"
+     data-options="为了节省内存占用空间|为了关工具能立刻生效|为了快照可以被随意改|为了支持并发写入"
+     data-answer="1"
+     data-explain="存引用让运行中关闭的工具在闸门 3 立刻被拦下（防 TOCTOU），拷贝则会留下旧快照。"></div>
+
+<div class="quiz"
+     data-question="启动就绪时，程序正阻塞在哪一行？"
+     data-options="main() 函数的最后一行|_repl 里的 input 调用处|asyncio.run 的事件循环处|await llm.complete 调用处"
+     data-answer="1"
+     data-explain="_repl 里的 input(&quot;\n你&gt; &quot;) 是阻塞调用，程序停在这里等用户输入——这就是启动链路的终点。"></div>
+
+<div class="quiz"
+     data-question="coffee_createOrder 挂载后，它的自动重试次数是多少？"
+     data-options="0 次，不允许自动重试|1 次，只读类才允许|2 次，与配置项一致|3 次，与会话预算一致"
+     data-answer="0"
+     data-explain="effect=commit 由派生表映射为 max_retries=0：非幂等的提交类操作重放会重复下单。"></div>
+
+<div class="quiz-score" id="quiz-score"></div>
+
+<h2 id="checklist">自测清单 · 下一课</h2>
+
+<h3>自测清单（能口头答出就算过）</h3>
+<ol>
+  <li>说出 18 个节点的顺序，并指出每个节点的文件归属。</li>
+  <li>解释为什么 <code>.env</code> 在 <code>main()</code> 之前就生效了。</li>
+  <li>解释 <code>include_local</code> 为什么同时决定了"能不能降级"。</li>
+  <li>说出 MCP 工具名 <code>coffee_queryShopList</code> 是怎么拼出来的，以及策略表查不到时会怎样。</li>
+  <li>说出 <code>ToolRuntime</code> 存引用不拷贝的工程理由。</li>
+  <li>指出"新加一个 MCP Server"需要改哪三处（<code>mcp.json</code> / 画像表 / 策略表）。</li>
+  <li>指出"新加一个 CLI 参数"需要改哪两处（<code>_build_parser</code> / <code>main</code> 的分流）。</li>
+</ol>
+
+<div class="callout key">
+  <span class="label">下一课的入口已经铺好</span>
+  <p>你已经知道启动阶段产出了什么：一条工具链（10 个工具）、一份工具快照、一套权限、一条 LLM 客户端。
+  下一课从 <code>你&gt; </code> 之后接着走：模型返回 <code>tool_calls</code> →
+  <code>AgentLoop._invoke</code> 取审批与确认 → <code>ToolRuntime</code> 的<strong>八道闸门</strong> →
+  执行 → 结果回填成 tool 消息 → 进入下一轮。</p>
+</div>
+
+<h3>主源（建议按这个顺序读）</h3>
+<ol>
+  <li><a href="https://docs.astral.sh/uv/concepts/projects/config/">uv 官方文档：Configuring projects</a> —— entry point 表与可编辑安装（本课节点 01）</li>
+  <li><a href="https://docs.python.org/3/reference/import.html">Python 参考手册：The import system</a> —— import 链与模块缓存（本课节点 03–04）</li>
+  <li><a href="https://docs.python.org/3/library/asyncio-runner.html">Python 文档：asyncio Runners</a> —— <code>asyncio.run</code> 的事件循环语义（本课节点 10）</li>
+  <li><a href="https://docs.python.org/3/library/contextlib.html">Python 文档：contextlib</a> —— <code>asynccontextmanager</code> 与 <code>AsyncExitStack</code>（本课节点 14）</li>
+  <li><a href="https://modelcontextprotocol.io/specification/2026-07-28/basic/lifecycle">MCP 规范：Lifecycle</a> —— 握手与协议版本（本课节点 14 的"协议前沿"）</li>
+</ol>
+
+<p class="source-note">
+  想深挖某个节点、或想让我把某段调用链再拆细一层，直接问。
+  下一课我们从 <code>AgentLoop.run</code> 进入执行阶段；
+  如果你在这一课的自测清单上有任何一条答不上来，先告诉我卡在哪一条，我们回炉。
+</p>
+
+<div class="nav-links">
+  <span>← 起点</span>
+  <span><a href="../reference/startup-node-map.html">启动节点图（速查表）</a> · <a href="../reference/glossary.html">术语表</a> · <a href="../MISSION.md">MISSION</a></span>
+  <span>下一课：用户输入之后 →</span>
+</div>
+
+</main>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>术语表：order-agent 启动链路</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<main>
+
+<div class="kicker">速查表 · 可打印</div>
+<h1>术语表</h1>
+<p class="lede">
+  本工作区的规范语言。讲、写、改代码时都用这里的词——同一个概念只有一个名字，
+  讨论才不会各说各话。
+</p>
+
+<div class="meta">
+  <span>规范源文件：<a href="../GLOSSARY.md">GLOSSARY.md</a></span>
+  <span>第 1 课引入的词条标"待验证"，检索练习通过后转正</span>
+</div>
+
+<h2>运行与入口</h2>
+
+<dl>
+  <dt><strong>启动链路</strong> <span class="file-ref">待验证</span></dt>
+  <dd>从 <code>uv run order-agent</code> 敲进终端，到程序打印 <code>你&gt; </code> 等待用户输入为止的全部过程。
+  <br><span class="file-ref">别叫：启动流程、初始化流程、bootstrap</span></dd>
+
+  <dt><strong>项目脚本 (project script)</strong></dt>
+  <dd><code>pyproject.toml</code> 的 <code>[project.scripts]</code> 表中的一条声明，形如
+  <code>order-agent = "order_agent.main:main"</code>。
+  <br><span class="file-ref">别叫：命令映射、script 配置</span></dd>
+
+  <dt><strong>控制台脚本 (console script)</strong></dt>
+  <dd>由构建后端根据项目脚本生成的可执行包装器，等价于 <code>import 模块; 调用入口函数()</code>。
+  <br><span class="file-ref">别叫：入口点脚本、exe 入口</span></dd>
+
+  <dt><strong>import 期副作用</strong></dt>
+  <dd>模块被首次导入时执行的顶层代码产生的副作用。本项目的典型例子是 <code>.env</code> 在
+  <code>config</code> 模块被导入的当下就写进了 <code>os.environ</code>，而不是等 <code>main()</code> 才开始。
+  <br><span class="file-ref">别叫：导入时副作用、模块初始化</span></dd>
+
+  <dt><strong>启动就绪</strong></dt>
+  <dd>banner 打印完毕、程序阻塞在 <code>input("\n你&gt; ")</code> 上的状态。
+  <br><span class="file-ref">别叫：启动完成、就绪态</span></dd>
+</dl>
+
+<h2>配置</h2>
+
+<dl>
+  <dt><strong>配置快照</strong> <span class="file-ref">待验证</span></dt>
+  <dd><code>get_settings()</code> 在进程内构造并缓存的那一份 <code>Settings</code>。它是一次快照，
+  运行中改 <code>.env</code> 不会让它自动更新。
+  <br><span class="file-ref">别叫：当前配置、实时配置</span></dd>
+
+  <dt><strong>白名单摘除</strong> <span class="file-ref">待验证</span></dt>
+  <dd>权限白名单不包含某工具所需权限时，该工具被从工具快照里直接摘掉——模型看不见它，
+  也就不会去调一个必然被拒的工具。
+  <br><span class="file-ref">别叫：权限过滤、工具移除</span></dd>
+
+  <dt><strong>黑名单摘除</strong> <span class="file-ref">待验证</span></dt>
+  <dd><code>MCP_DENIED_TOOLS</code> 命中的工具在装配阶段被整体摘除，策略上标记为 <code>denied</code>。
+  <br><span class="file-ref">别叫：拉黑、禁用</span></dd>
+</dl>
+
+<h2>工具链</h2>
+
+<dl>
+  <dt><strong>工具链 (ToolChain)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>一次会话挂载的全部工具及其配套运行时、执行上下文、权限授予结果的只读聚合体。
+  <br><span class="file-ref">别叫：工具集、工具列表</span></dd>
+
+  <dt><strong>工具快照 (ToolSnapshot)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>模型在本次请求中能看见的工具集合，是 <code>ToolRegistry.snapshot(routes, enabled)</code> 的产物，不可修改。
+  <br><span class="file-ref">别叫：工具视图、可见工具</span></dd>
+
+  <dt><strong>策略表</strong> <span class="file-ref">待验证</span></dt>
+  <dd><code>mcp/setup.py</code> 的 <code>_TOOL_POLICY</code>：远端工具真实名 → 治理策略声明（权限、风险、副作用）。
+  查不到才按名字推断，推断不出则 fail-closed。
+  <br><span class="file-ref">别叫：策略映射表、权限表</span></dd>
+
+  <dt><strong>副作用分类 (effect)</strong> <span class="file-ref">待验证</span></dt>
+  <dd><code>read / idempotent_write / write / commit / unknown</code> 五档。
+  幂等性、重试资格、审批门槛、是否需要用户确认，全部由它派生。
+  <br><span class="file-ref">别叫：副作用类型、effect 类型</span></dd>
+
+  <dt><strong>闸门</strong> <span class="file-ref">待验证</span></dt>
+  <dd><code>runtime/executor.py</code> 里 <code>_prepare</code> 的八道检查。任何一道不过就短路返回错误结果，不进入执行。
+  <br><span class="file-ref">别叫：检查、守卫、校验</span></dd>
+
+  <dt><strong>降级</strong> <span class="file-ref">待验证</span></dt>
+  <dd>MCP 全部连接失败且允许降级时，丢弃远端工具、只用本地工具继续运行。
+  <br><span class="file-ref">别叫：回退、兜底</span></dd>
+
+  <dt><strong>一次性审批凭证</strong></dt>
+  <dd>高风险或写类工具必须持有的、仅对单次调用有效的放行凭据，由审批方签发。
+  <br><span class="file-ref">别叫：审批、授权</span></dd>
+
+  <dt><strong>用户当场确认</strong></dt>
+  <dd>不可逆操作（<code>commit</code> / <code>unknown</code>）必须由用户在提示符前点头才可执行。
+  <br><span class="file-ref">别叫：二次确认、确认弹窗</span></dd>
+</dl>
+
+<div class="callout key">
+  <span class="label">三处最容易被混用的说法</span>
+  <p>① <strong>闸门</strong>只指 runtime 的八道检查；② <strong>策略表</strong>只指
+  <code>mcp/setup.py</code> 的 <code>_TOOL_POLICY</code>；③ <strong>快照</strong>分两种——
+  <code>ToolSnapshot</code>（模型可见的工具集合）与"配置快照"（<code>Settings</code> 的进程内副本）。</p>
+</div>
+
+<div class="nav-links">
+  <span>← 起点</span>
+  <span><a href="../lessons/0001-startup-chain-trace.html">第 1 课</a> · <a href="startup-node-map.html">启动节点图</a></span>
+  <span>术语表 · 打印用</span>
+</div>
+
+</main>
+</body>
+</html>
