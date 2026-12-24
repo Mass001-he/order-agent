@@ -315,6 +315,20 @@ class LocalShellOperations:
         except ProcessLookupError:
             pass
 
+    async def _kill_and_reap(
+        self, proc: asyncio.subprocess.Process
+    ) -> bytes:
+        """杀掉整个进程树并回收管道里剩余的输出。
+
+        回收失败（超时 / 管道已关）时返回空字节，不把异常盖过调用方的取消。
+        """
+        await self._kill_tree(proc)
+        try:
+            raw, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        except (asyncio.TimeoutError, OSError):
+            return b""
+        return raw
+
     def _finalize(
         self,
         *,
@@ -375,11 +389,12 @@ class LocalShellOperations:
             raw, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
         except asyncio.TimeoutError:
             timed_out = True
-            await self._kill_tree(proc)
-            try:
-                raw, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
-            except (asyncio.TimeoutError, OSError):
-                raw = b""
+            raw = await self._kill_and_reap(proc)
+        except asyncio.CancelledError:
+            # 外部取消（Ctrl+C / runtime 超时或主动中止）：先杀掉整个进程树
+            # 再向上传播，否则孤儿进程会在后台继续跑
+            await self._kill_and_reap(proc)
+            raise
         duration_ms = int((time.perf_counter() - started) * 1000)
 
         returncode = proc.returncode
@@ -429,6 +444,10 @@ def make_shell_handler(
         context: ExecutionContext,
     ) -> Mapping[str, Any]:
         """执行一条 shell 命令并返回 ShellOutput。"""
+        # 入口检查点：本轮已中止就不启动新进程
+        signal = context.signal
+        if signal is not None:
+            signal.throw_if_aborted()
         # 防御式再校验：即使闸门已放过，这里也不信任入参
         payload = ShellInput.model_validate(params)
         classified = classify_shell_command(payload.command)

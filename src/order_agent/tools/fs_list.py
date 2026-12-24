@@ -62,6 +62,9 @@ def make_fs_list_handler(scope: WorkspaceScope):
         params: Mapping[str, Any],
         context: ExecutionContext,
     ) -> Mapping[str, Any]:
+        signal = context.signal
+        if signal is not None:
+            signal.throw_if_aborted()
         payload = FsListInput.model_validate(params)
         try:
             target = scope.resolve(payload.path)
@@ -71,6 +74,8 @@ def make_fs_list_handler(scope: WorkspaceScope):
             raise ToolBusinessError("NOT_A_DIRECTORY", f"不是目录: {payload.path}")
 
         children = [_entry_for(child) for child in target.iterdir()]
+        if signal is not None:
+            signal.throw_if_aborted()
         children.sort(key=lambda item: (item.kind != "dir", item.name.lower()))
         truncated = len(children) > payload.limit
         return FsListOutput(

@@ -25,8 +25,10 @@ import argparse
 import asyncio
 import json
 import logging
+import signal
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -325,11 +327,46 @@ def _load_specs(
     return apply_disabled_servers(specs, disabled_servers)
 
 
-def _make_prompter():
+class _PromptState:
+    """审批/确认提示的阻塞状态：SIGINT 处理器据此决定是否打断 input()。"""
+
+    __slots__ = ("active",)
+
+    def __init__(self) -> None:
+        self.active = False
+
+
+def _prompt_input(prompting: _PromptState, text: str) -> str:
+    """在审批提示期读一行输入，期间标记 prompting.active。
+
+    SIGINT 处理器靠 active 判断 Ctrl+C 是否发生在 input() 阻塞期，
+    以便抛 KeyboardInterrupt 打断它（否则 PEP 475 会自动重试 input）。
+
+    Args:
+        prompting: 审批提示状态。
+        text: 提示文案。
+
+    Returns:
+        去除首尾空白的输入；EOF / 被 Ctrl+C 打断时返回空串。
+    """
+    prompting.active = True
+    try:
+        return input(text).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
+    finally:
+        prompting.active = False
+
+
+def _make_prompter(prompting: _PromptState):
     """构造落库 gate 的交互提示函数。
 
     审批与确认通道合并为一次交互；shell 命令被分类为 dangerous 时
     要求输入大写 YES 才能放行。
+
+    Args:
+        prompting: 审批提示状态（供 SIGINT 处理器判断是否在 input() 中）。
 
     Returns:
         (调用, 工具, 展示信息) -> 是否同意 的可调用对象。
@@ -356,17 +393,8 @@ def _make_prompter():
         print(f"参数：{json.dumps(call.arguments, ensure_ascii=False, default=str)}")
         print(f"参数指纹：{info.args_digest[:12]}")
         if info.classification == "dangerous":
-            try:
-                answer = input("危险命令：请输入 YES 确认执行？").strip()
-            except (EOFError, KeyboardInterrupt):
-                print()
-                return False
-            return answer == "YES"
-        try:
-            answer = input("确认执行？(y/N) ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return False
+            return _prompt_input(prompting, "危险命令：请输入 YES 确认执行？") == "YES"
+        answer = _prompt_input(prompting, "确认执行？(y/N) ").lower()
         return answer in ("y", "yes")
 
     return prompt
@@ -385,7 +413,11 @@ def _resolve_approval_db_path(
     return PROJECT_ROOT / "var" / "approvals.db"
 
 
-def _make_store_gate(store: ApprovalStore, chain: ToolChain) -> StoreBackedGate:
+def _make_store_gate(
+    store: ApprovalStore,
+    chain: ToolChain,
+    prompting: _PromptState | None = None,
+) -> StoreBackedGate:
     """构造本次会话的落库审批 gate（同时用作 approver 与 confirmer）。
 
     同一对象同时承担两条通道：AgentLoop 一次交互即完成审批 + 确认，
@@ -394,6 +426,7 @@ def _make_store_gate(store: ApprovalStore, chain: ToolChain) -> StoreBackedGate:
     Args:
         store: 审批存储。
         chain: 已装配的工具链（提供 trace_id 与上下文快照）。
+        prompting: 审批提示状态；为 None 时新建一份。
 
     Returns:
         落库版交互 gate。
@@ -410,7 +443,7 @@ def _make_store_gate(store: ApprovalStore, chain: ToolChain) -> StoreBackedGate:
             "permissions": sorted(context.permissions),
             "trace_id": context.trace_id,
         },
-        prompter=_make_prompter(),
+        prompter=_make_prompter(prompting if prompting is not None else _PromptState()),
         decided_by="cli:user",
     )
 
@@ -432,40 +465,109 @@ def _print_banner(settings: Settings, model: str, chain: ToolChain) -> None:
     print("有副作用的操作会先向你确认；输入 exit 退出。")
 
 
-async def _repl(agent: AgentLoop) -> None:
-    """跑交互式对话循环。"""
-    while True:
-        try:
-            user_input = input("\n你> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
+def _make_sigint_handler(
+    abort: Callable[[str], bool],
+    is_turn_active: Callable[[], bool],
+    is_prompting: Callable[[], bool],
+) -> Callable[[int, Any], None]:
+    """构造 SIGINT 处理器：运行中中止本轮，空闲时按原语义退出。
 
-        if user_input.lower() in EXIT_WORDS:
-            break
-        if user_input == RESET_COMMAND:
-            agent.reset()
-            print("已重置会话。")
-            continue
-        if not user_input:
-            continue
+    审批提示（input）阻塞期间按 Ctrl+C：先发中止信号，再抛
+    KeyboardInterrupt 打断 input()（PEP 475 会自动重试 input，
+    不抛异常就退不出来）。
 
-        try:
-            answer = await agent.run(user_input)
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        except LLMQuotaExceeded as exc:
-            print(f"配额不足: {exc}（输入 {RESET_COMMAND} 可开启新会话）")
-            continue
-        except LLMError as exc:
-            print(f"LLM 调用失败: {exc}")
-            continue
-        except RuntimeError as exc:
-            print(f"运行失败: {exc}")
-            continue
+    Args:
+        abort: 中止当前轮次的函数（通常传入 ``agent.abort``）。
+        is_turn_active: 当前是否有进行中的轮次。
+        is_prompting: 当前是否阻塞在审批/确认的 input() 提示上。
 
-        print(f"助手> {answer}")
+    Returns:
+        可直接注册给 ``signal.signal(signal.SIGINT, ...)`` 的处理函数。
+    """
+
+    def handle_sigint(signum: int, frame: Any) -> None:
+        if is_turn_active():
+            abort("ctrl+c")
+            if is_prompting():
+                raise KeyboardInterrupt
+            return
+        raise KeyboardInterrupt
+
+    return handle_sigint
+
+
+async def _repl(agent: AgentLoop, prompting: _PromptState | None = None) -> None:
+    """跑交互式对话循环。
+
+    运行中按 Ctrl+C 中止本轮（信号经 abort 传到 handler，立即中断），
+    空闲（等待输入）时按 Ctrl+C 退出。
+    """
+    if prompting is None:
+        prompting = _PromptState()
+    turn_active = False
+    previous_handler: Any = None
+    installed = False
+    try:
+        previous_handler = signal.signal(
+            signal.SIGINT,
+            _make_sigint_handler(
+                agent.abort,
+                lambda: turn_active,
+                lambda: prompting.active,
+            ),
+        )
+        installed = True
+    except (ValueError, OSError):
+        # 非主线程等场景无法安装信号处理器：退回默认行为
+        pass
+
+    try:
+        while True:
+            try:
+                user_input = input("\n你> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+
+            if user_input.lower() in EXIT_WORDS:
+                break
+            if user_input == RESET_COMMAND:
+                agent.reset()
+                print("已重置会话。")
+                continue
+            if not user_input:
+                continue
+
+            turn_active = True
+            try:
+                result = await agent.run(user_input)
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            except LLMQuotaExceeded as exc:
+                print(f"配额不足: {exc}（输入 {RESET_COMMAND} 可开启新会话）")
+                continue
+            except LLMError as exc:
+                print(f"LLM 调用失败: {exc}")
+                continue
+            except RuntimeError as exc:
+                print(f"运行失败: {exc}")
+                continue
+            finally:
+                turn_active = False
+
+            if result.stop_reason == "aborted":
+                print(
+                    f"\n已中止本轮（{result.abort_reason or 'user'}），可继续输入。"
+                )
+                continue
+            if result.stop_reason == "max_rounds":
+                print("达到最大轮次上限，未得到最终回复。")
+                continue
+            print(f"助手> {result.text}")
+    finally:
+        if installed:
+            signal.signal(signal.SIGINT, previous_handler)
 
 
 async def _agent_session(
@@ -517,7 +619,8 @@ async def _agent_session(
                 return
 
             # 审批与确认走同一个落库 gate：一次交互同时满足两条通道
-            gate = _make_store_gate(approval_store, chain)
+            prompt_state = _PromptState()
+            gate = _make_store_gate(approval_store, chain, prompt_state)
             agent = AgentLoop(
                 llm,
                 chain.snapshot,
@@ -531,7 +634,7 @@ async def _agent_session(
                 call_retry_budget=settings.agent_call_retry_budget,
             )
             _print_banner(settings, model, chain)
-            await _repl(agent)
+            await _repl(agent, prompt_state)
     finally:
         await llm.aclose()
 

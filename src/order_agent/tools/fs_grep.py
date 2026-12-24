@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -82,6 +83,9 @@ def make_fs_grep_handler(scope: WorkspaceScope):
         params: Mapping[str, Any],
         context: ExecutionContext,
     ) -> Mapping[str, Any]:
+        signal = context.signal
+        if signal is not None:
+            signal.throw_if_aborted()
         payload = FsGrepInput.model_validate(params)
         try:
             regex = re.compile(payload.pattern)
@@ -99,6 +103,11 @@ def make_fs_grep_handler(scope: WorkspaceScope):
         hits: list[str] = []
         truncated = False
         for file_path in _iter_files(target):
+            if signal is not None:
+                # 每个文件一次检查点：同步 handler 长期占着事件循环时，
+                # 中止仍能通过 threading.Event 立即可见；睡眠让出一次调度
+                signal.throw_if_aborted()
+                await asyncio.sleep(0)
             try:
                 if file_path.stat().st_size > MAX_GREP_FILE_BYTES or _looks_binary(file_path):
                     continue
@@ -107,6 +116,8 @@ def make_fs_grep_handler(scope: WorkspaceScope):
                 continue
             relative = scope.display(file_path)
             for lineno, line in enumerate(text.splitlines(), start=1):
+                if lineno % 200 == 0 and signal is not None:
+                    signal.throw_if_aborted()
                 if regex.search(line) is None:
                     continue
                 snippet = line.strip()[:MAX_HIT_LINE_CHARS]

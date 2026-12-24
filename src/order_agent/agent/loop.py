@@ -16,22 +16,40 @@
 语义重试预算：模型可能原样重调同一个工具（同一工具 + 同一参数）。
 这类重调不占轮次额度也没有退避，靠指纹计数封顶。
 
+主动中止：每轮 run() 创建一个 AbortController，把只读 AbortSignal 放进
+ExecutionContext.signal 并传给 LLM 调用，外部可调用 abort()（线程安全：
+UI 取消按钮 / Ctrl+C 信号处理器）触发。中止后：
+- 在飞的工具调用由 runtime 中止 handler，及时返回 ABORTED；
+- 尚未执行的 tool_call 也会补一条 ABORTED 回执，保持 assistant tool_calls 成对；
+- 正在等待的 LLM 调用被中止，若模型已经给出部分文本则保留为 assistant 消息，
+  否则撤掉本轮 user 消息；
+- ABORTED 不计入同参重调预算；
+- 本轮以 TurnResult(stop_reason="aborted") 结束，历史保持成对，下一轮可以继续。
+
 约束：本模块只依赖 llm.contracts 的 LLMProvider 协议，
 不直接依赖具体 provider，也不碰 MCP。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 
+from ..abort import ABORT_GRACE_S, AbortController, AbortSignal, abort_task_and_wait
 from ..approvals.contracts import ApprovalPending
-from ..llm.contracts import LLMProvider, Message, to_assistant_message
+from ..llm.contracts import (
+    ChatResponse,
+    LLMProvider,
+    Message,
+    to_assistant_message,
+)
 from ..llm.errors import LLMError
 from ..llm.quota import LLMQuota
 from ..runtime.contracts import ExecutionContext, ToolCall, ToolError, ToolResultMessage
-from ..runtime.executor import ToolRuntime
+from ..runtime.executor import ToolRuntime, make_aborted_result
 from ..runtime.registry import ToolDefinition, ToolSnapshot
 from .tool_call_adapter import parse_tool_calls, to_provider_tool_message
 
@@ -40,6 +58,27 @@ Approver = Callable[[ToolCall, ToolDefinition], bool]
 
 # 用户当场确认方：(调用, 工具) -> 是否确认
 Confirmer = Callable[[ToolCall, ToolDefinition], bool]
+
+# 一轮对话的结束原因（对齐 pi 的 stopReason 命名）：
+# - stop：正常得到模型最终回复（或模型没有回复文本的完成态）；
+# - aborted：外部 abort() 中止，可能带部分结果；
+# - max_rounds：耗尽最大轮次仍未得到最终回复。
+TurnStopReason = Literal["stop", "aborted", "max_rounds"]
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    """一轮 run() 的结果。
+
+    Attributes:
+        text: 模型最终文本；中止时尽可能保留已产生的部分文本，无则空串。
+        stop_reason: 本轮结束原因（stop / aborted / max_rounds）。
+        abort_reason: 中止原因（如 ``"ctrl+c"`` / ``"user"``）；未中止时为 None。
+    """
+
+    text: str
+    stop_reason: TurnStopReason = "stop"
+    abort_reason: str | None = None
 
 # 助手的基础设定：角色、目标与行为准则
 BASE_SYSTEM_PROMPT = """你是「一点就好」的智能点单助手，服务于瑞幸与麦当劳的门店点单场景。
@@ -131,6 +170,8 @@ class AgentLoop:
         self._call_retry_budget = max(call_retry_budget, 0)
         self._messages: list[Message] = []
         self._call_failures: dict[str, int] = {}
+        # 当前进行中的轮次中止控制器（供跨线程 abort() 触发）
+        self._active_controller: AbortController | None = None
 
         resolved_model = model or getattr(llm, "model", None)
         if not resolved_model:
@@ -160,20 +201,38 @@ class AgentLoop:
         """当前会话的消息历史（副本）。"""
         return list(self._messages)
 
-    async def run(self, user_prompt: str) -> str:
-        """跑一轮带工具的对话，返回最终给用户的文本。
+    def abort(self, reason: str = "user") -> bool:
+        """请求中止正在进行的轮次（线程安全：可在 UI 线程/信号处理器调用）。
+
+        Args:
+            reason: 中止原因，会写进 ABORTED 回执与 TurnResult.abort_reason；
+                首次触发生效，后续调用不覆盖原因。
+
+        Returns:
+            True 表示本次调用触发了中止；
+            当前没有进行中的轮次时返回 False。
+        """
+        controller = self._active_controller
+        if controller is None:
+            return False
+        return controller.abort(reason)
+
+    async def run(self, user_prompt: str) -> TurnResult:
+        """跑一轮带工具的对话，返回本轮结果。
 
         多轮对话时，历史消息保留在循环内部，下一轮自动带上；
-        需要清空时调用 :meth:`reset`。
+        需要清空时调用 :meth:`reset`。通过 :meth:`abort` 可以主动中止本轮，
+        本轮以 stop_reason="aborted" 结束（不是异常故障），已产生的部分结果保留。
 
         Args:
             user_prompt: 用户输入。
 
         Returns:
-            模型最后一次的文本回复。
+            TurnResult：text 为模型最终文本（中止时尽可能保留部分文本），
+            stop_reason 为 ``"stop"`` / ``"aborted"`` / ``"max_rounds"``。
 
         Raises:
-            RuntimeError: 超过 max_rounds 仍未给出最终回复。
+            LLMError: 模型调用失败（且不是本轮中止导致的），本轮 user 消息已撤回。
         """
         if not self._messages:
             self._messages.append(
@@ -190,6 +249,10 @@ class AgentLoop:
         if self._quota is not None:
             self._quota.begin_turn()
 
+        controller = AbortController(reason="user")
+        signal = controller.signal
+        context = replace(self._context, signal=signal)
+        self._active_controller = controller
         try:
             for _round_no in range(1, self._max_rounds + 1):
                 # 每轮都取最新快照：运行中被禁用的工具要能从模型可见范围里消失
@@ -198,30 +261,134 @@ class AgentLoop:
 
                 # 传副本给模型：历史列表会在本轮持续追加，
                 # 直接传引用会让「本次请求的内容」随后被改写
-                response = await self._llm.complete(
-                    messages=list(messages),
-                    tools=selected_tools,
-                    tool_choice="auto",
-                )
+                response = await self._complete(messages, selected_tools, signal)
+                # 中止优先：竞速中响应先完成但信号同时已触发时，
+                # 仍按中止收束本轮，不继续跑工具
+                if signal.aborted or response.stop_reason == "aborted":
+                    return self._aborted_at_llm(
+                        user_message, response.content or "", signal
+                    )
                 messages.append(to_assistant_message(response))
 
                 calls, invalid = parse_tool_calls(response.tool_calls)
                 if not calls and not invalid:
-                    return response.content or "模型没有返回文本回复。"
+                    return TurnResult(
+                        text=response.content or "模型没有返回文本回复。"
+                    )
 
                 # 参数非法的调用也要回一条 tool 消息，否则下一轮会因缺少回执被拒绝
                 messages.extend(invalid)
 
                 for call in calls:
-                    result = await self._invoke(call)
+                    if signal.aborted:
+                        # 中止后不再启动新工具，但必须补 ABORTED 回执：
+                        # 否则 assistant tool_calls 缺回执，下一轮会被上游拒绝
+                        messages.append(
+                            to_provider_tool_message(
+                                make_aborted_result(call, signal.reason or "user")
+                            )
+                        )
+                        continue
+                    result = await self._invoke(call, context)
                     messages.append(to_provider_tool_message(result))
+
+                # 工具阶段被中止（或中止在最后一个工具完成后才到）：
+                # 此时所有 tool_call 都已有回执，历史成对，可安全中断本轮
+                if signal.aborted:
+                    return TurnResult(
+                        text="",
+                        stop_reason="aborted",
+                        abort_reason=signal.reason or "user",
+                    )
         except LLMError:
+            if signal.aborted:
+                # 中止导致在飞 LLM 调用失败（连接被断等）：按中止收束，
+                # 不把用户主动中止报成故障
+                return self._aborted_at_llm(user_message, "", signal)
             # 本轮 user 消息没被回答，撤掉它：
             # 留在历史里会变成孤儿消息，跟着下一轮一起发给模型。
             self._discard(user_message)
             raise
+        finally:
+            self._active_controller = None
 
-        raise RuntimeError("MAX_ROUNDS_EXCEEDED")
+        return TurnResult(text="", stop_reason="max_rounds")
+
+    def _aborted_at_llm(
+        self,
+        user_message: Message,
+        partial: str,
+        signal: AbortSignal,
+    ) -> TurnResult:
+        """LLM 阶段被中止时的收束：保留 partial 文本或撤回孤儿 user 消息。
+
+        Args:
+            user_message: 本轮 user 消息对象。
+            partial: 已收到的部分文本；为空表示模型还没产出内容。
+            signal: 本轮中止信号。
+
+        Returns:
+            stop_reason="aborted" 的 TurnResult。
+        """
+        if partial:
+            # 有部分文本：作为 assistant 消息留下，user 与 assistant 成对
+            self._messages.append({"role": "assistant", "content": partial})
+        else:
+            # 模型还没回答：本轮 user 消息是孤儿，撤掉它
+            self._discard(user_message)
+        return TurnResult(
+            text=partial,
+            stop_reason="aborted",
+            abort_reason=signal.reason or "user",
+        )
+
+    async def _complete(
+        self,
+        messages: list[Message],
+        selected_tools: list[dict[str, Any]],
+        signal: AbortSignal,
+    ) -> ChatResponse:
+        """调用 LLM，并让等待可被中止信号及时打断。
+
+        与工具执行同一套语义：LLM 调用以独立任务运行，与中止信号竞速；
+        中止先到时取消在飞请求（宽限期内等它收尾），返回 stop_reason="aborted"
+        的响应，由 run() 决定部分结果如何收束。
+
+        Args:
+            messages: 当前消息历史（传副本给模型）。
+            selected_tools: 最新工具快照转换出的 tools 参数。
+            signal: 本轮中止信号。
+
+        Returns:
+            模型响应；中止先到时返回 content=None、stop_reason="aborted" 的响应。
+            普通 LLMError 原样上抛（由 run 回滚孤儿消息）。
+        """
+        call_task = asyncio.ensure_future(
+            self._llm.complete(
+                messages=list(messages),
+                tools=selected_tools,
+                tool_choice="auto",
+                signal=signal,
+            )
+        )
+        signal_waiter = asyncio.ensure_future(signal.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {call_task, signal_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            signal_waiter.cancel()
+            await abort_task_and_wait(call_task, ABORT_GRACE_S)
+            raise
+        finally:
+            if not signal_waiter.done():
+                signal_waiter.cancel()
+
+        if call_task in done and not signal.aborted:
+            return call_task.result()
+        await abort_task_and_wait(call_task, ABORT_GRACE_S)
+        return ChatResponse(content=None, model=self._model, stop_reason="aborted")
 
     def _discard(self, message: Message) -> None:
         """按对象身份从历史里撤掉一条消息。
@@ -250,19 +417,26 @@ class AgentLoop:
             return self._snapshot
         return self._snapshot_provider()
 
-    async def _invoke(self, call: ToolCall) -> ToolResultMessage:
+    async def _invoke(
+        self,
+        call: ToolCall,
+        context: ExecutionContext,
+    ) -> ToolResultMessage:
         """执行一次工具调用；按策略取得审批凭证与用户确认。
 
         Args:
             call: 模型发出的工具调用。
+            context: 带本轮中止信号的执行上下文。
 
         Returns:
             工具执行结果；未获放行时返回带 APPROVAL_REQUIRED 或
-            CONFIRMATION_REQUIRED 的错误结果。
+            CONFIRMATION_REQUIRED 的错误结果；本轮已中止时返回 ABORTED。
         """
         snapshot = self._current_snapshot()
         tool = snapshot.tools.get(call.name)
-        context = self._context
+        signal = context.signal
+        if signal is not None and signal.aborted:
+            return make_aborted_result(call, signal.reason or "user")
 
         # 语义重试预算：同一 (工具, 参数) 反复失败时，再调一次也是同样的结果
         fingerprint = _fingerprint(call)
@@ -299,11 +473,17 @@ class AgentLoop:
                     )
 
         result = await self._runtime.invoke(snapshot, call, context)
-        if result.is_error:
+        if result.is_error and not self._is_aborted(result):
+            # ABORTED 是用户中断而不是工具失败，不计入同参重调预算
             self._call_failures[fingerprint] = (
                 self._call_failures.get(fingerprint, 0) + 1
             )
         return result
+
+    @staticmethod
+    def _is_aborted(result: ToolResultMessage) -> bool:
+        """结果是否为本轮中止产生的 ABORTED。"""
+        return result.error is not None and result.error.code == "ABORTED"
 
     def _budget_exceeded(self, call: ToolCall) -> ToolResultMessage:
         """同参重调预算用尽：不再执行，直接告诉模型别再试了。

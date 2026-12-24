@@ -16,6 +16,27 @@ from .errors import classify_exception, is_internal_cancellation
 from .normalize import normalize_mcp_result
 
 
+def _is_external_abort(context: ExecutionContext) -> bool:
+    """判断当前 CancelledError 是不是外层（runtime / 用户）在中止本次调用。
+
+    runtime 超时或主动中止时会 ``task.cancel()`` handler 任务；MCP SDK 内部的
+    anyio task group 可能把这次取消包装成带 ``Cancelled via cancel scope``
+    前缀的 CancelledError。只看前缀会把外层中止误判成链路故障并触发重试，
+    所以先用中止信号与任务的取消计数判定外部中止。
+
+    Args:
+        context: 执行上下文（带本轮中止信号）。
+
+    Returns:
+        True 表示本次取消来自外层，必须原样上抛。
+    """
+    signal = context.signal
+    if signal is not None and signal.aborted:
+        return True
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > 0
+
+
 def make_mcp_handler(client: Any, spec: ServerSpec, remote_name: str) -> Handler:
     """为某个远端工具生成处理器。
 
@@ -33,13 +54,17 @@ def make_mcp_handler(client: Any, spec: ServerSpec, remote_name: str) -> Handler
         context: ExecutionContext,
     ) -> Mapping[str, Any]:
         """调用远端工具并归一化结果。"""
+        signal = context.signal
+        if signal is not None:
+            signal.throw_if_aborted()
         try:
             result = await client.call_tool(remote_name, dict(params))
         except asyncio.CancelledError as exc:
             # MCP SDK 内部取消：远端断连表现为 CancelledError（BaseException 的
             # 子类，except Exception 抓不到）。内部取消按传输层故障处理，
-            # 外层取消（Ctrl+C）原样往上抛。
-            if not is_internal_cancellation(exc):
+            # 外层取消（runtime 超时 / 主动中止 / Ctrl+C）原样往上抛——
+            # 外部中止判定优先于 anyio 前缀，避免中止被误判成链路故障。
+            if _is_external_abort(context) or not is_internal_cancellation(exc):
                 raise
             code, retry_scope = classify_exception(exc)
             raise ToolBusinessError(

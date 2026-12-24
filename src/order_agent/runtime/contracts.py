@@ -16,6 +16,8 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..abort import AbortSignal
+
 
 class StrictModel(BaseModel):
     """禁止额外字段的模型基类。
@@ -152,6 +154,7 @@ class ExecutionContext:
         approved_call_ids: 已获一次性人工审批凭证的调用 ID。
         confirmed_call_ids: 已获用户当场确认的调用 ID。
         trace_id: 会话/轮次追踪 ID，贯穿审批记录与审计日志。
+        signal: 本轮中止信号；非空时 handler 可在检查点协作感知中止（见 order_agent.abort）。
     """
 
     user_id: str
@@ -160,6 +163,7 @@ class ExecutionContext:
     approved_call_ids: frozenset[str] = frozenset()
     confirmed_call_ids: frozenset[str] = frozenset()
     trace_id: str = ""
+    signal: AbortSignal | None = None
 
 
 @dataclass(frozen=True)

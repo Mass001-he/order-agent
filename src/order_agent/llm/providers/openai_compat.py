@@ -14,12 +14,15 @@ deepseek / openai / qwen / ollama 都提供 OpenAI 兼容的
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 import httpx
 
+from ...abort import AbortSignal
 from ..contracts import (
     ChatResponse,
+    LLMStopReason,
     Message,
     TokenUsage,
     ToolCallRequest,
@@ -76,6 +79,7 @@ class OpenAICompatibleProvider:
         tool_choice: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        signal: AbortSignal | None = None,
         **kwargs: Any,
     ) -> ChatResponse:
         """发起一轮对话，返回结构化结果。
@@ -86,11 +90,19 @@ class OpenAICompatibleProvider:
             tool_choice: 工具选择策略，如 "auto"。
             temperature: 采样温度。
             max_tokens: 最大生成 token 数。
+            signal: 本轮中止信号；检查点（发请求前 / 异常后 / 响应后）
+                主动判断 aborted，提前以 stop_reason="aborted" 结束。
             **kwargs: 其余透传给服务端的请求字段。
 
         Raises:
             LLMError: 网络异常、HTTP 错误状态码或响应结构异常。
         """
+        # 检查点 1：发请求前已中止，不再发请求
+        if signal is not None and signal.aborted:
+            return ChatResponse(
+                content=None, model=self.model, stop_reason="aborted"
+            )
+
         payload: dict[str, Any] = {"model": self.model, "messages": list(messages)}
         if tools is not None:
             payload["tools"] = list(tools)
@@ -107,9 +119,18 @@ class OpenAICompatibleProvider:
             response.raise_for_status()
             data = response.json()
         except Exception as exc:
+            # 检查点 2：中止导致在飞请求被断开/失败：按中止收束，不归类成链路故障
+            if signal is not None and signal.aborted:
+                return ChatResponse(
+                    content=None, model=self.model, stop_reason="aborted"
+                )
             raise _classify(exc, self.chat_url) from exc
 
-        return _parse_response(data, self.chat_url, self.model)
+        parsed = _parse_response(data, self.chat_url, self.model)
+        # 检查点 3：响应已到但本轮已中止：保留内容，标记 aborted
+        if signal is not None and signal.aborted:
+            return replace(parsed, stop_reason="aborted")
+        return parsed
 
     async def aclose(self) -> None:
         """关闭底层 HTTP 连接。"""
@@ -243,8 +264,41 @@ def _parse_response(data: Any, url: str, fallback_model: str) -> ChatResponse:
         model=str(data.get("model") or fallback_model),
         tool_calls=_parse_tool_calls(message.get("tool_calls")),
         usage=_parse_usage(data.get("usage")),
+        stop_reason=_map_stop_reason(_extract_finish_reason(data)),
         raw=data,
     )
+
+
+def _extract_finish_reason(data: Any) -> Any:
+    """取出 choices[0].finish_reason；结构对不上时返回 None。"""
+    if not isinstance(data, dict):
+        return None
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first = choices[0]
+    if not isinstance(first, dict):
+        return None
+    return first.get("finish_reason")
+
+
+def _map_stop_reason(finish_reason: Any) -> LLMStopReason:
+    """把 OpenAI 的 finish_reason 映射成内部 LLMStopReason（对齐 pi-ai 口径）。
+
+    Args:
+        finish_reason: 上游 choices[0].finish_reason。
+
+    Returns:
+        stop / length / tool_use / error 之一。
+    """
+    if finish_reason is None or finish_reason == "stop":
+        return "stop"
+    if finish_reason == "length":
+        return "length"
+    if finish_reason in ("tool_calls", "function_call"):
+        return "tool_use"
+    # content_filter 等其余值：按异常结束处理
+    return "error"
 
 
 def _extract_message(data: Any) -> dict[str, Any] | None:

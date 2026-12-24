@@ -26,6 +26,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ..abort import AbortSignal
 from .contracts import ChatResponse, LLMProvider, Message
 from .errors import (
     LLMError,
@@ -75,6 +76,7 @@ class RetryingProvider:
         tool_choice: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        signal: AbortSignal | None = None,
         **kwargs: Any,
     ) -> ChatResponse:
         """发起一轮对话，失败时按策略有限重试。
@@ -85,6 +87,8 @@ class RetryingProvider:
             tool_choice: 工具选择策略。
             temperature: 采样温度。
             max_tokens: 最大生成 token；为 None 时用配额策略的默认值。
+            signal: 本轮中止信号；检查点（发请求前 / 异常后 / 退避期间 / 响应后）
+                主动判断 aborted，提前返回 stop_reason="aborted" 的响应，不再重试。
             **kwargs: 其余透传给底层 provider。
 
         Returns:
@@ -95,6 +99,12 @@ class RetryingProvider:
             LLMRetriesExhausted: 重试次数或总时长耗尽后仍然失败。
             LLMError: 不可重试的失败，原样向上抛。
         """
+        # 检查点 1：发请求前已中止：不发请求、不重试
+        if signal is not None and signal.aborted:
+            return ChatResponse(
+                content=None, model=self.model, stop_reason="aborted"
+            )
+
         policy = self._quota.retry_policy
         token_policy = self._quota.token_policy
 
@@ -117,12 +127,18 @@ class RetryingProvider:
                     tool_choice=tool_choice,
                     temperature=temperature,
                     max_tokens=effective_max_tokens,
+                    signal=signal,
                     **kwargs,
                 )
             except asyncio.CancelledError:
                 # 用户中断（Ctrl+C）不是失败，原样往上抛
                 raise
             except LLMError as exc:
+                # 检查点 2：中止导致的在飞请求失败：按中止收束，不重试也不报错
+                if signal is not None and signal.aborted:
+                    return ChatResponse(
+                        content=None, model=self.model, stop_reason="aborted"
+                    )
                 # 保守记账：可能已被上游计费的失败才记账
                 self._quota.charge_failed_attempt(estimated_prompt, exc.kind)
                 if not self._can_retry(exc):
@@ -156,10 +172,22 @@ class RetryingProvider:
                     attempts,
                     delay,
                 )
-                await asyncio.sleep(delay)
+                # 检查点 3：退避期间感知中止；signal=None 时保留 asyncio.sleep 路径
+                if signal is None:
+                    await asyncio.sleep(delay)
+                else:
+                    try:
+                        await asyncio.wait_for(signal.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
+                    if signal.aborted:
+                        return ChatResponse(
+                            content=None, model=self.model, stop_reason="aborted"
+                        )
                 continue
 
             self._quota.charge(response.usage)
+            # 检查点 4：底层 provider 已按中止截断的响应，照常返回由上层收束
             return response
 
     def _can_retry(self, exc: LLMError) -> bool:

@@ -23,6 +23,8 @@ from typing import (
     runtime_checkable,
 )
 
+from ..abort import AbortSignal
+
 
 class Message(TypedDict):
     """一条对话消息（OpenAI 兼容形状）。
@@ -66,6 +68,15 @@ class TokenUsage:
     total_tokens: int = 0
 
 
+# 一次模型调用的结束原因（对齐 pi-ai 的 stopReason 口径）：
+# - stop：正常结束（或上游没给 finish_reason）；
+# - length：达到 max_tokens 被截断；
+# - tool_use：模型要求调用工具；
+# - error：上游异常结束（如 content_filter）；
+# - aborted：本轮中止信号触发，已截断本次调用。
+LLMStopReason = Literal["stop", "length", "tool_use", "error", "aborted"]
+
+
 @dataclass(frozen=True, slots=True)
 class ChatResponse:
     """一次对话的结果。
@@ -76,6 +87,7 @@ class ChatResponse:
         tool_calls: 模型请求的工具调用。
         usage: token 用量；上游未返回时为 None。
         cost: 本次调用的费用；上游未提供时为 None。
+        stop_reason: 本次调用的结束原因（见 :data:`LLMStopReason`）。
         raw: 服务端返回的原始响应体。
     """
 
@@ -84,6 +96,7 @@ class ChatResponse:
     tool_calls: tuple[ToolCallRequest, ...] = ()
     usage: TokenUsage | None = None
     cost: float | None = None
+    stop_reason: LLMStopReason = "stop"
     raw: dict[str, Any] = field(default_factory=dict)
 
     def __str__(self) -> str:
@@ -110,6 +123,7 @@ class LLMProvider(Protocol):
         tool_choice: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        signal: AbortSignal | None = None,
         **kwargs: Any,
     ) -> ChatResponse:
         """发起一轮对话，返回结构化结果。
@@ -120,6 +134,8 @@ class LLMProvider(Protocol):
             tool_choice: 工具选择策略，如 "auto"。
             temperature: 采样温度。
             max_tokens: 最大生成 token 数。
+            signal: 本轮中止信号；已中止时不应再发起请求，
+                返回 content=None、stop_reason="aborted" 的响应。
             **kwargs: 其余透传给服务端的请求字段。
 
         Raises:

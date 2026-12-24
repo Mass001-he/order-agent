@@ -16,6 +16,7 @@
 from .contracts import (
     ChatResponse,
     LLMProvider,
+    LLMStopReason,
     Message,
     TokenUsage,
     ToolCallRequest,
@@ -46,6 +47,7 @@ __all__ = [
     "LLMQuotaExceeded",
     "LLMRetriesExhausted",
     "LLMRetryPolicy",
+    "LLMStopReason",
     "LLMTokenPolicy",
     "Message",
     "OpenAICompatibleProvider",

@@ -72,6 +72,9 @@ async def get_user_location(
     Returns:
         UserLocationOutput 的字典形式。
     """
+    signal = context.signal
+    if signal is not None:
+        signal.throw_if_aborted()
     # 防御式再校验：即使闸门已放过，这里也不信任入参
     EmptyInput.model_validate(params)
 
@@ -97,6 +100,9 @@ async def get_drink_preference(
     Returns:
         DrinkPreferenceOutput 的字典形式，note 为一句提示语。
     """
+    signal = context.signal
+    if signal is not None:
+        signal.throw_if_aborted()
     EmptyInput.model_validate(params)
 
     profile = _profile_for(context)

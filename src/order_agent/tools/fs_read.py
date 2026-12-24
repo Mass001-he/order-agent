@@ -56,6 +56,9 @@ def make_fs_read_handler(scope: WorkspaceScope):
         params: Mapping[str, Any],
         context: ExecutionContext,
     ) -> Mapping[str, Any]:
+        signal = context.signal
+        if signal is not None:
+            signal.throw_if_aborted()
         payload = FsReadInput.model_validate(params)
         try:
             target = scope.resolve(payload.path)
@@ -69,6 +72,8 @@ def make_fs_read_handler(scope: WorkspaceScope):
             )
 
         text = target.read_text(encoding="utf-8", errors="replace")
+        if signal is not None:
+            signal.throw_if_aborted()
         lines = text.splitlines(keepends=True)
         selected = "".join(lines[payload.offset : payload.offset + payload.limit])
         truncated = payload.offset + payload.limit < len(lines)

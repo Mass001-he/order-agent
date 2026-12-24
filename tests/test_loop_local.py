@@ -217,7 +217,8 @@ def _failing_snapshot(handler: FailingHandler):
 
 
 def _run(agent: AgentLoop, prompt: str) -> str:
-    return asyncio.run(agent.run(prompt))
+    """运行一轮并取回复文本。"""
+    return asyncio.run(agent.run(prompt)).text
 
 
 # ---------------------------------------------------------------- 用例
@@ -333,8 +334,8 @@ def test_to_provider_tool_message() -> None:
     }
 
 
-def test_max_rounds_exceeded() -> None:
-    """模型一直要调工具时，超过 max_rounds 抛 MAX_ROUNDS_EXCEEDED。"""
+def test_max_rounds_returns_stop_reason() -> None:
+    """模型一直要调工具时，超过 max_rounds 以 stop_reason="max_rounds" 结束。"""
     responses = [
         _tool_response(f"call-{i}", "local_get_user_location", "{}")
         for i in range(3)
@@ -348,8 +349,10 @@ def test_max_rounds_exceeded() -> None:
         max_rounds=3,
     )
 
-    with pytest.raises(RuntimeError, match="MAX_ROUNDS_EXCEEDED"):
-        _run(agent, "一直调")
+    result = asyncio.run(agent.run("一直调"))
+
+    assert result.stop_reason == "max_rounds"
+    assert result.text == ""
 
 
 def test_agent_requires_model_name() -> None:

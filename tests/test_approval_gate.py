@@ -648,7 +648,7 @@ def test_loop_returns_approval_pending_and_executes_after_decision(
     )
 
     first = asyncio.run(agent.run("帮我执行命令"))
-    assert first == "已提交审批，等待决定。"
+    assert first.text == "已提交审批，等待决定。"
     assert env.ops.calls == []
 
     pending = store.list_pending(trace_id="trace-1")
@@ -668,7 +668,7 @@ def test_loop_returns_approval_pending_and_executes_after_decision(
         store.decide(record.id, approved=True, decided_by="ops")
 
     second = asyncio.run(agent.run("再试一次"))
-    assert second == "命令已执行。"
+    assert second.text == "命令已执行。"
     assert env.ops.calls == ["echo async"]
     assert store.list_pending(trace_id="trace-1") == []
 
@@ -711,7 +711,7 @@ def test_approval_pending_does_not_consume_retry_budget(tmp_path: Path) -> None:
 
     answer = asyncio.run(agent.run("执行"))
 
-    assert answer == "等待审批。"
+    assert answer.text == "等待审批。"
     assert env.ops.calls == []
     receipts = [
         m for m in llm.requests[2]["messages"] if m.get("role") == "tool"
@@ -773,6 +773,6 @@ def test_same_gate_object_is_prompted_once(tmp_path: Path) -> None:
 
     answer = asyncio.run(agent.run("执行"))
 
-    assert answer == "已执行。"
+    assert answer.text == "已执行。"
     assert prompts == ["local_shell"]
     assert env.ops.calls == ["echo x"]

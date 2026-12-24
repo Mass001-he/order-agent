@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -207,3 +208,34 @@ def test_missing_workspace_raises(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         asyncio.run(ops.exec(spawn, timeout_s=1.0))
+
+
+def test_local_shell_cancel_kills_process_tree(tmp_path: Path) -> None:
+    """取消（Ctrl+C / runtime 取消）要杀整个进程树，不留下继续写文件的孤儿进程。"""
+    marker = tmp_path / "should-not-exist.txt"
+    if os.name == "nt":
+        command = f"Start-Sleep -Seconds 2; Set-Content -Path '{marker}' -Value x"
+    else:
+        command = f"sleep 2; touch '{marker}'"
+
+    async def scenario() -> None:
+        ops = LocalShellOperations(workspace=tmp_path)
+        spawn = ShellSpawnContext(
+            command=command,
+            cwd=tmp_path,
+            env=build_sandbox_env(),
+        )
+        task = asyncio.create_task(ops.exec(spawn, timeout_s=30.0))
+        await asyncio.sleep(1.0)
+        began = time.perf_counter()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        elapsed = time.perf_counter() - began
+        # 取消应立即生效，而不是等子进程睡完 2 秒
+        assert elapsed < 1.5
+
+    asyncio.run(scenario())
+    # 如果进程树没杀干净，marker 会在剩下的时间里被写出来
+    time.sleep(2.0)
+    assert not marker.exists()
