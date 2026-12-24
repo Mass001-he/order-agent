@@ -16,13 +16,20 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
 import pytest
 
 from order_agent.agent.loop import AgentLoop, TurnResult
-from order_agent.llm.contracts import ChatResponse, Message, ToolCallRequest
+from order_agent.llm.contracts import (
+    ChatDelta,
+    ChatResponse,
+    ChatStreamEnd,
+    Message,
+    StreamEvent,
+    ToolCallRequest,
+)
 from order_agent.runtime.contracts import (
     EmptyInput,
     ExecutionContext,
@@ -59,6 +66,27 @@ class FakeLLM:
         )
         return self._responses.pop(0)
 
+    async def astream(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamEvent]:
+        """按预设顺序以流式事件返回响应并记录请求。"""
+        self.requests.append(
+            {
+                "messages": list(messages),
+                "tools": tools,
+                "tool_choice": tool_choice,
+            }
+        )
+        response = self._responses.pop(0)
+        if response.content:
+            yield ChatDelta(content=response.content)
+        yield ChatStreamEnd(response)
+
     async def aclose(self) -> None:
         """释放资源。"""
         return None
@@ -85,6 +113,20 @@ class HangingLLM:
         self.started.set()
         await asyncio.Event().wait()
         return ChatResponse(content="unreachable")
+
+    async def astream(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamEvent]:
+        """挂起直到被取消。"""
+        self.calls += 1
+        self.started.set()
+        await asyncio.Event().wait()
+        yield ChatStreamEnd(ChatResponse(content="unreachable"))
 
     async def aclose(self) -> None:
         """释放资源。"""

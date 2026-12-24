@@ -16,6 +16,12 @@
 语义重试预算：模型可能原样重调同一个工具（同一工具 + 同一参数）。
 这类重调不占轮次额度也没有退避，靠指纹计数封顶。
 
+流式输出：每轮 LLM 调用走 ``LLMProvider.astream()``，增量文本经
+``run(on_text=...)`` 实时回调，每轮结束经 ``on_round_end=...`` 通知收行；
+循环后续逻辑（工具轮、历史回填、中止收束）与非流式完全一致——
+终态 ``response`` 仍是完整 ChatResponse，工具调用从中解析。
+工具轮之前的中间轮若先吐文本再调工具，这些文本也会实时展示并写入历史。
+
 主动中止：每轮 run() 创建一个 AbortController，把只读 AbortSignal 放进
 ExecutionContext.signal 并传给 LLM 调用，外部可调用 abort()（线程安全：
 UI 取消按钮 / Ctrl+C 信号处理器）触发。中止后：
@@ -41,7 +47,9 @@ from typing import Any, Literal
 from ..abort import ABORT_GRACE_S, AbortController, AbortSignal, abort_task_and_wait
 from ..approvals.contracts import ApprovalPending
 from ..llm.contracts import (
+    ChatDelta,
     ChatResponse,
+    ChatStreamEnd,
     LLMProvider,
     Message,
     to_assistant_message,
@@ -217,7 +225,13 @@ class AgentLoop:
             return False
         return controller.abort(reason)
 
-    async def run(self, user_prompt: str) -> TurnResult:
+    async def run(
+        self,
+        user_prompt: str,
+        *,
+        on_text: Callable[[str], None] | None = None,
+        on_round_end: Callable[[], None] | None = None,
+    ) -> TurnResult:
         """跑一轮带工具的对话，返回本轮结果。
 
         多轮对话时，历史消息保留在循环内部，下一轮自动带上；
@@ -226,6 +240,10 @@ class AgentLoop:
 
         Args:
             user_prompt: 用户输入。
+            on_text: 每收到一段增量文本回调一次（同步，与 approver 同风格）；
+                为 None 时不展示增量，只返回最终结果。
+            on_round_end: 每轮 LLM 调用结束（正常/中止/异常）时回调一次，
+                供调用方收行（如打印换行）；为 None 时不回调。
 
         Returns:
             TurnResult：text 为模型最终文本（中止时尽可能保留部分文本），
@@ -261,7 +279,14 @@ class AgentLoop:
 
                 # 传副本给模型：历史列表会在本轮持续追加，
                 # 直接传引用会让「本次请求的内容」随后被改写
-                response = await self._complete(messages, selected_tools, signal)
+                # 流式调用：增量文本经 on_text 实时回调，每轮结束经 on_round_end 收行
+                response = await self._complete_stream(
+                    messages,
+                    selected_tools,
+                    signal,
+                    on_text=on_text,
+                    on_round_end=on_round_end,
+                )
                 # 中止优先：竞速中响应先完成但信号同时已触发时，
                 # 仍按中止收束本轮，不继续跑工具
                 if signal.aborted or response.stop_reason == "aborted":
@@ -342,53 +367,82 @@ class AgentLoop:
             abort_reason=signal.reason or "user",
         )
 
-    async def _complete(
+    async def _complete_stream(
         self,
         messages: list[Message],
         selected_tools: list[dict[str, Any]],
         signal: AbortSignal,
+        *,
+        on_text: Callable[[str], None] | None,
+        on_round_end: Callable[[], None] | None,
     ) -> ChatResponse:
-        """调用 LLM，并让等待可被中止信号及时打断。
+        """流式调用 LLM，并把增量文本实时回调给调用方。
 
         与工具执行同一套语义：LLM 调用以独立任务运行，与中止信号竞速；
         中止先到时取消在飞请求（宽限期内等它收尾），返回 stop_reason="aborted"
-        的响应，由 run() 决定部分结果如何收束。
+        的响应（content 为已收到的部分文本），由 run() 决定部分结果如何收束。
 
         Args:
             messages: 当前消息历史（传副本给模型）。
             selected_tools: 最新工具快照转换出的 tools 参数。
             signal: 本轮中止信号。
+            on_text: 每收到一段增量文本回调一次；为 None 时仅内部累积。
+            on_round_end: 本轮 LLM 调用结束（正常/中止/异常）时回调一次，
+                供 CLI 收行；为 None 时不回调。
 
         Returns:
-            模型响应；中止先到时返回 content=None、stop_reason="aborted" 的响应。
+            终态响应；中止先到时返回带已收部分文本、stop_reason="aborted" 的响应。
             普通 LLMError 原样上抛（由 run 回滚孤儿消息）。
         """
-        call_task = asyncio.ensure_future(
-            self._llm.complete(
+        received: list[str] = []
+        final: ChatResponse | None = None
+
+        async def consume() -> ChatResponse:
+            nonlocal final
+            async for event in self._llm.astream(
                 messages=list(messages),
                 tools=selected_tools,
                 tool_choice="auto",
                 signal=signal,
+            ):
+                if isinstance(event, ChatDelta):
+                    received.append(event.content)
+                    if on_text is not None:
+                        on_text(event.content)
+                elif isinstance(event, ChatStreamEnd):
+                    final = event.response
+            return final or ChatResponse(
+                content="".join(received) or None,
+                model=self._model,
             )
-        )
+
+        call_task = asyncio.ensure_future(consume())
         signal_waiter = asyncio.ensure_future(signal.wait())
         try:
-            done, _pending = await asyncio.wait(
-                {call_task, signal_waiter},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        except asyncio.CancelledError:
-            signal_waiter.cancel()
-            await abort_task_and_wait(call_task, ABORT_GRACE_S)
-            raise
-        finally:
-            if not signal_waiter.done():
+            try:
+                done, _pending = await asyncio.wait(
+                    {call_task, signal_waiter},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            except asyncio.CancelledError:
                 signal_waiter.cancel()
+                await abort_task_and_wait(call_task, ABORT_GRACE_S)
+                raise
+            finally:
+                if not signal_waiter.done():
+                    signal_waiter.cancel()
 
-        if call_task in done and not signal.aborted:
-            return call_task.result()
-        await abort_task_and_wait(call_task, ABORT_GRACE_S)
-        return ChatResponse(content=None, model=self._model, stop_reason="aborted")
+            if call_task in done and not signal.aborted:
+                return call_task.result()
+            await abort_task_and_wait(call_task, ABORT_GRACE_S)
+            return ChatResponse(
+                content="".join(received) or None,
+                model=self._model,
+                stop_reason="aborted",
+            )
+        finally:
+            if on_round_end is not None:
+                on_round_end()
 
     def _discard(self, message: Message) -> None:
         """按对象身份从历史里撤掉一条消息。

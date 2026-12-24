@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,14 @@ from typing import Any
 import pytest
 
 from order_agent import main as main_module
-from order_agent.llm.contracts import ChatResponse, Message, ToolCallRequest
+from order_agent.llm.contracts import (
+    ChatDelta,
+    ChatResponse,
+    ChatStreamEnd,
+    Message,
+    StreamEvent,
+    ToolCallRequest,
+)
 from order_agent.toolchain import build_toolchain
 
 # ---------------------------------------------------------------- 假 LLM
@@ -24,7 +31,7 @@ from order_agent.toolchain import build_toolchain
 class FakeLLM:
     """实现 LLMProvider 协议的假客户端。"""
 
-    def __init__(self, responses: list[ChatResponse], model: str = "fake-model") -> None:
+    def __init__(self, responses: list[Any], model: str = "fake-model") -> None:
         self._responses = list(responses)
         self.model = model
         self.requests: list[dict[str, Any]] = []
@@ -47,6 +54,33 @@ class FakeLLM:
             }
         )
         return self._responses.pop(0)
+
+    async def astream(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamEvent]:
+        """按预设顺序以流式事件返回响应，并记录请求参数。"""
+        self.requests.append(
+            {
+                "messages": list(messages),
+                "tools": tools,
+                "tool_choice": tool_choice,
+            }
+        )
+        result = self._responses.pop(0)
+        if isinstance(result, list):
+            # 预设为事件脚本：原样逐个产出
+            for event in result:
+                yield event
+            return
+        response: ChatResponse = result
+        if response.content:
+            yield ChatDelta(content=response.content)
+        yield ChatStreamEnd(response)
 
     async def aclose(self) -> None:
         """释放资源。"""
@@ -436,3 +470,51 @@ def test_enable_shell_prompts_once_and_persists_consumed_records(
     assert all(row[3] == "local_shell" for row in rows)
     assert all(row[4] == "cust-1001" for row in rows)
     assert all(row[5] == "demo-tenant" for row in rows)
+
+
+def test_tool_round_streams_intermediate_text_before_final_reply(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """工具轮中间文本先流出，次轮最终回复另起一行；输出不重复。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    created: list[FakeLLM] = []
+
+    def factory(settings: Any, quota: Any = None) -> FakeLLM:
+        client = FakeLLM(
+            [
+                [
+                    ChatDelta(content="我先查一下"),
+                    ChatStreamEnd(
+                        ChatResponse(
+                            content="我先查一下",
+                            tool_calls=(
+                                ToolCallRequest(
+                                    id="call-1",
+                                    name="local_get_user_location",
+                                    arguments="{}",
+                                ),
+                            ),
+                        )
+                    ),
+                ],
+                [
+                    ChatDelta(content="你在"),
+                    ChatDelta(content="朝阳门"),
+                    ChatStreamEnd(ChatResponse(content="你在朝阳门")),
+                ],
+            ]
+        )
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(main_module, "create_llm", factory)
+    _patch_toolchain(monkeypatch)
+    monkeypatch.setattr("builtins.input", _make_input(["我在哪", "exit"]))
+
+    main_module.main(["--local-only"])
+
+    out = capsys.readouterr().out
+    assert "助手> 我先查一下\n助手> 你在朝阳门\n" in out
+    assert out.count("助手> ") == 2
+    assert len(created[0].requests) == 2

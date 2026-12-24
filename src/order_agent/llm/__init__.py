@@ -11,13 +11,21 @@
 - ``quota.py``：会话级配额账本（记账与拦截）
 - ``retry.py``：网关——**全项目唯一的 LLM 重试决策点**
 - ``providers/``：各厂商适配器（只做协议翻译）
+
+两种调用形态：
+
+- ``complete()``：一次性拿完整结果；
+- ``astream()``：流式拿增量文本 + 终态（重试边界在首块 delta 之前）。
 """
 
 from .contracts import (
+    ChatDelta,
     ChatResponse,
+    ChatStreamEnd,
     LLMProvider,
     LLMStopReason,
     Message,
+    StreamEvent,
     TokenUsage,
     ToolCallRequest,
     normalize_tool_call_id,
@@ -39,7 +47,9 @@ from .retry import RetryingProvider
 
 __all__ = [
     "RETRYABLE_KINDS",
+    "ChatDelta",
     "ChatResponse",
+    "ChatStreamEnd",
     "LLMError",
     "LLMErrorKind",
     "LLMProvider",
@@ -52,6 +62,7 @@ __all__ = [
     "Message",
     "OpenAICompatibleProvider",
     "RetryingProvider",
+    "StreamEvent",
     "TokenUsage",
     "ToolCallRequest",
     "build_quota",

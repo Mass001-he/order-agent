@@ -14,6 +14,10 @@
 4. 退避（尊重服务端给的 ``Retry-After``，限流用更大的退避基数）；
 5. 每次重试前检查总时长上限与会话级重试预算，够了就收手。
 
+流式形态（``astream``）同样跑这套闸门，但重试边界只在**首块 delta 产出前**：
+一旦已经向调用方产出过增量文本，后续失败不再重试（否则会重复输出），
+改为产出 stop_reason="error" 的终态，保留已收到的部分文本。
+
 约束：本模块不认识任何厂商 SDK，只依赖 ``llm.contracts.LLMProvider`` 协议。
 """
 
@@ -23,11 +27,19 @@ import asyncio
 import logging
 import random
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
 from ..abort import AbortSignal
-from .contracts import ChatResponse, LLMProvider, Message
+from .contracts import (
+    ChatDelta,
+    ChatResponse,
+    ChatStreamEnd,
+    LLMProvider,
+    Message,
+    StreamEvent,
+    TokenUsage,
+)
 from .errors import (
     LLMError,
     LLMErrorKind,
@@ -35,7 +47,7 @@ from .errors import (
     LLMRetriesExhausted,
     retry_decision,
 )
-from .quota import LLMQuota
+from .quota import LLMQuota, estimate_text_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +201,212 @@ class RetryingProvider:
             self._quota.charge(response.usage)
             # 检查点 4：底层 provider 已按中止截断的响应，照常返回由上层收束
             return response
+
+    async def astream(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        signal: AbortSignal | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamEvent]:
+        """发起一轮流式对话，首块 delta 产出前按策略有限重试。
+
+        重试边界：一旦已向调用方产出过 ChatDelta，后续失败不再重试
+        （重试会重复输出已展示文本），改产出 stop_reason="error" 的终态，
+        保留已收到的部分文本。
+
+        Args:
+            messages: 对话历史，OpenAI 兼容形状。
+            tools: 可供模型调用的工具声明。
+            tool_choice: 工具选择策略。
+            temperature: 采样温度。
+            max_tokens: 最大生成 token；为 None 时用配额策略的默认值。
+            signal: 本轮中止信号；检查点（发请求前 / 异常后 / 退避期间 / 流中）
+                主动判断 aborted，提前产出 stop_reason="aborted" 的终态，不再重试。
+            **kwargs: 其余透传给底层 provider。
+
+        Yields:
+            ChatDelta（增量文本）与终态 ChatStreamEnd。
+
+        Raises:
+            LLMQuotaExceeded: 配额不足，请求根本没发出去。
+            LLMRetriesExhausted: 重试次数或总时长耗尽后仍然失败（仅首块前）。
+            LLMError: 不可重试的失败，原样向上抛。
+        """
+        # 检查点 1：发请求前已中止：不发请求、不重试
+        if signal is not None and signal.aborted:
+            yield ChatStreamEnd(
+                ChatResponse(content=None, model=self.model, stop_reason="aborted")
+            )
+            return
+
+        policy = self._quota.retry_policy
+        token_policy = self._quota.token_policy
+
+        effective_max_tokens = (
+            max_tokens if max_tokens is not None else token_policy.max_tokens
+        )
+        estimated_prompt = self._quota.estimate_prompt_tokens(messages, tools)
+        self._quota.check_before_send(estimated_prompt)
+
+        deadline = time.monotonic() + policy.deadline_s
+        attempts = 0
+        retries = 0
+
+        while True:
+            attempts += 1
+            emitted = False
+            partial: list[str] = []
+            try:
+                async for event in self._base.astream(
+                    messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    temperature=temperature,
+                    max_tokens=effective_max_tokens,
+                    signal=signal,
+                    **kwargs,
+                ):
+                    if isinstance(event, ChatDelta):
+                        emitted = True
+                        partial.append(event.content)
+                        yield event
+                    else:
+                        self._charge_stream(event.response, estimated_prompt)
+                        yield event
+                        return
+            except asyncio.CancelledError:
+                # 用户中断（Ctrl+C）不是失败，原样往上抛
+                raise
+            except LLMError as exc:
+                # 检查点 2：中止导致的在飞请求失败：按中止收束，不重试也不报错
+                if signal is not None and signal.aborted:
+                    yield ChatStreamEnd(
+                        ChatResponse(
+                            content="".join(partial) or None,
+                            model=self.model,
+                            stop_reason="aborted",
+                        )
+                    )
+                    return
+                # 保守记账：可能已被上游计费的失败才记账
+                self._quota.charge_failed_attempt(estimated_prompt, exc.kind)
+                if emitted:
+                    # 已经向用户吐过字：重试会重复输出，转为终态保留部分文本
+                    logger.warning(
+                        "llm_stream_interrupted kind=%s attempt=%d",
+                        exc.kind.value,
+                        attempts,
+                    )
+                    yield ChatStreamEnd(
+                        ChatResponse(
+                            content="".join(partial),
+                            model=self.model,
+                            stop_reason="error",
+                            raw={"error": str(exc)},
+                        )
+                    )
+                    return
+                if not self._can_retry(exc):
+                    raise
+                if retries >= policy.max_retries:
+                    raise LLMRetriesExhausted(
+                        f"重试 {retries} 次后仍失败: {exc}",
+                        kind=exc.kind,
+                        attempts=attempts,
+                        cause=exc,
+                    ) from exc
+
+                delay = self._backoff(exc, retries + 1)
+                if time.monotonic() + delay + policy.timeout_s > deadline:
+                    raise LLMRetriesExhausted(
+                        f"超过单次调用的总时长上限 {policy.deadline_s}s，停止重试: {exc}",
+                        kind=exc.kind,
+                        attempts=attempts,
+                        cause=exc,
+                    ) from exc
+
+                try:
+                    self._quota.take_retry()
+                except LLMQuotaExceeded as quota_exc:
+                    raise quota_exc from exc
+
+                retries += 1
+                logger.warning(
+                    "llm_retry kind=%s attempt=%d delay=%.2fs",
+                    exc.kind.value,
+                    attempts,
+                    delay,
+                )
+                # 检查点 3：退避期间感知中止；signal=None 时保留 asyncio.sleep 路径
+                if signal is None:
+                    await asyncio.sleep(delay)
+                else:
+                    try:
+                        await asyncio.wait_for(signal.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
+                    if signal.aborted:
+                        yield ChatStreamEnd(
+                            ChatResponse(
+                                content=None,
+                                model=self.model,
+                                stop_reason="aborted",
+                            )
+                        )
+                        return
+                continue
+
+            # 协议违例：底层流未产出终态就正常结束
+            if emitted:
+                yield ChatStreamEnd(
+                    ChatResponse(
+                        content="".join(partial),
+                        model=self.model,
+                        stop_reason="error",
+                        raw={"error": "stream ended without terminal event"},
+                    )
+                )
+                return
+            raise LLMError(
+                f"流式响应未产出终态（model={self.model}）",
+                kind=LLMErrorKind.BAD_RESPONSE,
+            )
+
+    def _charge_stream(
+        self,
+        response: ChatResponse,
+        estimated_prompt_tokens: int,
+    ) -> None:
+        """流式终态记账：上游给了 usage 用真值，没给就用本地估算兜底。
+
+        流式请求都带 ``stream_options.include_usage``，主流上游会回 usage；
+        个别兼容服务不回时，若像非流式那样记为 0，配额护栏会失效，
+        所以按「已收到文本 + tool_call 参数」粗估补记（宁可略微高估）。
+
+        Args:
+            response: 流式终态响应。
+            estimated_prompt_tokens: 本次请求的预估输入 token。
+        """
+        if response.usage is not None:
+            self._quota.charge(response.usage)
+            return
+        completion = estimate_text_tokens(response.content or "")
+        for call in response.tool_calls:
+            completion += estimate_text_tokens(call.name)
+            completion += estimate_text_tokens(call.arguments)
+        estimated_prompt = max(estimated_prompt_tokens, 0)
+        self._quota.charge(
+            TokenUsage(
+                prompt_tokens=estimated_prompt,
+                completion_tokens=completion,
+                total_tokens=estimated_prompt + completion,
+            )
+        )
 
     def _can_retry(self, exc: LLMError) -> bool:
         """判断这个失败该不该原样重试。

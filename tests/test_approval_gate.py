@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -21,7 +21,14 @@ from order_agent.approvals import (
     StoreBackedGate,
     args_digest,
 )
-from order_agent.llm.contracts import ChatResponse, Message, ToolCallRequest
+from order_agent.llm.contracts import (
+    ChatDelta,
+    ChatResponse,
+    ChatStreamEnd,
+    Message,
+    StreamEvent,
+    ToolCallRequest,
+)
 from order_agent.runtime.contracts import (
     EmptyInput,
     ExecutionContext,
@@ -86,6 +93,27 @@ class FakeLLM:
             }
         )
         return self._responses.pop(0)
+
+    async def astream(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamEvent]:
+        """按预设顺序以流式事件返回响应。"""
+        self.requests.append(
+            {
+                "messages": list(messages),
+                "tools": tools,
+                "tool_choice": tool_choice,
+            }
+        )
+        response = self._responses.pop(0)
+        if response.content:
+            yield ChatDelta(content=response.content)
+        yield ChatStreamEnd(response)
 
     async def aclose(self) -> None:
         """释放资源。"""

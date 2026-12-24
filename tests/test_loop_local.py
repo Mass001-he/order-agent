@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
 import pytest
@@ -19,7 +19,15 @@ from order_agent.agent.tool_call_adapter import (
     parse_tool_calls,
     to_provider_tool_message,
 )
-from order_agent.llm.contracts import ChatResponse, Message, TokenUsage, ToolCallRequest
+from order_agent.llm.contracts import (
+    ChatDelta,
+    ChatResponse,
+    ChatStreamEnd,
+    Message,
+    StreamEvent,
+    TokenUsage,
+    ToolCallRequest,
+)
 from order_agent.llm.errors import LLMError
 from order_agent.llm.quota import LLMQuota
 from order_agent.runtime.contracts import (
@@ -70,6 +78,29 @@ class FakeLLM:
         if isinstance(result, Exception):
             raise result
         return result
+
+    async def astream(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamEvent]:
+        """按预设顺序以流式事件返回响应；预设里放异常则抛出。"""
+        self.requests.append(
+            {
+                "messages": list(messages),
+                "tools": tools,
+                "tool_choice": tool_choice,
+            }
+        )
+        result = self._responses.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        if result.content:
+            yield ChatDelta(content=result.content)
+        yield ChatStreamEnd(result)
 
     async def aclose(self) -> None:
         """释放资源。"""

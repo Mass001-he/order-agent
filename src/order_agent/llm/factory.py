@@ -45,6 +45,8 @@ def create_llm(
     返回的是网关（:class:`~order_agent.llm.retry.RetryingProvider`）：
     重试与配额拦截都在网关里，调用方拿到的仍是标准的
     :class:`~order_agent.llm.contracts.LLMProvider` 协议。
+    网关对 ``complete()`` 与 ``astream()`` 一视同仁：重试、配额拦截与
+    记账在两条路径上同口径透传。
 
     约束：本函数只读取传入的 settings 对象，不直接访问 os.environ，
     也不硬编码任何 API key。

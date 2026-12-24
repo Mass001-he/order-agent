@@ -49,6 +49,7 @@ from .config import (
     get_settings,
 )
 from .llm import (
+    ChatDelta,
     LLMError,
     LLMQuotaExceeded,
     Message,
@@ -286,18 +287,34 @@ async def _chat(settings: Settings) -> None:
             quota.begin_turn()
 
             messages = history + [{"role": "user", "content": user_input}]
+            printed = False
+            reply: str | None = None
             try:
-                resp = await llm.complete(messages)
+                async for event in llm.astream(messages):
+                    if isinstance(event, ChatDelta):
+                        if not printed:
+                            print("助手> ", end="", flush=True)
+                            printed = True
+                        print(event.content, end="", flush=True)
+                    else:
+                        reply = event.response.content
             except LLMQuotaExceeded as exc:
+                if printed:
+                    print()
                 print(f"配额不足: {exc}（输入 {RESET_COMMAND} 可开启新会话）")
                 continue
             except LLMError as exc:
+                if printed:
+                    print()
                 print(f"LLM 调用失败: {exc}")
                 continue
 
-            print(f"助手> {resp.content or ''}")
+            if printed:
+                print()
+            else:
+                print(f"助手> {reply or ''}")
             history.append({"role": "user", "content": user_input})
-            history.append({"role": "assistant", "content": resp.content or ""})
+            history.append({"role": "assistant", "content": reply or ""})
     finally:
         await llm.aclose()
 
@@ -496,6 +513,35 @@ def _make_sigint_handler(
     return handle_sigint
 
 
+class _StreamPrinter:
+    """流式输出的打印器：首段增量前补 ``助手> `` 前缀，轮次结束收行。"""
+
+    __slots__ = ("_line_open", "_wrote_any")
+
+    def __init__(self) -> None:
+        self._line_open = False
+        self._wrote_any = False
+
+    @property
+    def wrote_any(self) -> bool:
+        """本轮是否已经打印过增量文本。"""
+        return self._wrote_any
+
+    def on_text(self, delta: str) -> None:
+        """打印一段增量文本；行首时先补上助手前缀。"""
+        if not self._line_open:
+            print("助手> ", end="", flush=True)
+            self._line_open = True
+        print(delta, end="", flush=True)
+        self._wrote_any = True
+
+    def on_round_end(self) -> None:
+        """一轮 LLM 输出结束：行未收则换行，下一轮重新打印前缀。"""
+        if self._line_open:
+            print()
+            self._line_open = False
+
+
 async def _repl(agent: AgentLoop, prompting: _PromptState | None = None) -> None:
     """跑交互式对话循环。
 
@@ -539,8 +585,13 @@ async def _repl(agent: AgentLoop, prompting: _PromptState | None = None) -> None
                 continue
 
             turn_active = True
+            printer = _StreamPrinter()
             try:
-                result = await agent.run(user_input)
+                result = await agent.run(
+                    user_input,
+                    on_text=printer.on_text,
+                    on_round_end=printer.on_round_end,
+                )
             except (EOFError, KeyboardInterrupt):
                 print()
                 break
@@ -564,7 +615,9 @@ async def _repl(agent: AgentLoop, prompting: _PromptState | None = None) -> None
             if result.stop_reason == "max_rounds":
                 print("达到最大轮次上限，未得到最终回复。")
                 continue
-            print(f"助手> {result.text}")
+            if not printer.wrote_any:
+                # 模型没产出任何增量文本（如空回复兜底文案）：回退为一次性打印
+                print(f"助手> {result.text}")
     finally:
         if installed:
             signal.signal(signal.SIGINT, previous_handler)

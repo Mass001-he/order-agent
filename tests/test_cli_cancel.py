@@ -67,7 +67,7 @@ class StubAgent:
         self.prompts: list[str] = []
         self.aborted = False
 
-    async def run(self, user_prompt: str) -> TurnResult:
+    async def run(self, user_prompt: str, **kwargs: Any) -> TurnResult:
         """第一轮模拟被中止，第二轮返回正常答复。"""
         self.prompts.append(user_prompt)
         if not self.aborted:
@@ -100,3 +100,134 @@ def test_repl_reports_abort_and_keeps_session_alive(
     assert "已中止本轮（ctrl+c）" in out
     assert "助手> 第二轮答复" in out
     assert agent.prompts == ["第一问", "第二问"]
+
+
+# ---------------------------------------------------------------- 流式输出
+
+
+class StreamingStubAgent:
+    """按脚本调用流式回调的假 Agent。
+
+    每个脚本项对应一次 run()：(每轮 LLM 的增量片段列表, TurnResult)。
+    """
+
+    def __init__(self, script: list[tuple[list[list[str]], TurnResult]]) -> None:
+        self._script = list(script)
+        self.prompts: list[str] = []
+
+    async def run(
+        self,
+        user_prompt: str,
+        *,
+        on_text: Any = None,
+        on_round_end: Any = None,
+    ) -> TurnResult:
+        """逐轮回调增量与收行，返回预定的 TurnResult。"""
+        self.prompts.append(user_prompt)
+        rounds, result = self._script.pop(0)
+        for deltas in rounds:
+            for delta in deltas:
+                if on_text is not None:
+                    on_text(delta)
+            if on_round_end is not None:
+                on_round_end()
+        return result
+
+    def abort(self, reason: str = "user") -> bool:
+        """模拟中止接口。"""
+        return False
+
+    def reset(self) -> None:
+        """模拟重置会话。"""
+        return None
+
+
+def test_repl_streams_deltas_once_without_duplicate(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """_repl 流式打印增量文本，不再重复整段打印 result.text。"""
+    agent = StreamingStubAgent([([["你好", "呀"]], TurnResult(text="你好呀"))])
+    monkeypatch.setattr("builtins.input", _make_input(["你好", "exit"]))
+
+    asyncio.run(main_module._repl(agent))  # type: ignore[arg-type]
+
+    out = capsys.readouterr().out
+    assert "助手> 你好呀\n" in out
+    assert out.count("助手> ") == 1
+    assert out.count("你好呀") == 1
+
+
+def test_repl_tool_round_starts_new_prefixed_line_per_llm_round(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """同一轮里多轮 LLM 输出各占一行、各自带一次前缀（收行后复位）。"""
+    agent = StreamingStubAgent(
+        [([["我先查一下"], ["你在", "朝阳门"]], TurnResult(text="你在朝阳门"))]
+    )
+    monkeypatch.setattr("builtins.input", _make_input(["我在哪", "exit"]))
+
+    asyncio.run(main_module._repl(agent))  # type: ignore[arg-type]
+
+    out = capsys.readouterr().out
+    assert "助手> 我先查一下\n助手> 你在朝阳门\n" in out
+    assert out.count("助手> ") == 2
+
+
+def test_repl_aborted_partial_text_stays_on_its_line(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """流到一半中止：已打印文本保留且不重复，中止提示从新行开始。"""
+    agent = StreamingStubAgent(
+        [
+            (
+                [["说到一半"]],
+                TurnResult(
+                    text="说到一半", stop_reason="aborted", abort_reason="ctrl+c"
+                ),
+            )
+        ]
+    )
+    monkeypatch.setattr("builtins.input", _make_input(["你好", "exit"]))
+
+    asyncio.run(main_module._repl(agent))  # type: ignore[arg-type]
+
+    out = capsys.readouterr().out
+    assert "助手> 说到一半\n\n已中止本轮（ctrl+c）" in out
+    assert out.count("说到一半") == 1
+
+
+def test_repl_max_rounds_message_starts_on_new_line(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """达到最大轮次：已流出的中间文本先收行，提示另起一行。"""
+    agent = StreamingStubAgent(
+        [([["查1"]], TurnResult(text="", stop_reason="max_rounds"))]
+    )
+    monkeypatch.setattr("builtins.input", _make_input(["查", "exit"]))
+
+    asyncio.run(main_module._repl(agent))  # type: ignore[arg-type]
+
+    out = capsys.readouterr().out
+    assert "助手> 查1\n达到最大轮次上限，未得到最终回复。" in out
+
+
+def test_stream_printer_prefixes_once_per_round(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """_StreamPrinter：行首补前缀、收行复位、重复收行不出空行。"""
+    printer = main_module._StreamPrinter()
+    assert printer.wrote_any is False
+
+    printer.on_text("第一")
+    printer.on_text("轮")
+    printer.on_round_end()
+    printer.on_text("第二轮")
+    printer.on_round_end()
+    printer.on_round_end()  # 已收行时重复调用不应输出空行
+
+    assert printer.wrote_any is True
+    assert capsys.readouterr().out == "助手> 第一轮\n助手> 第二轮\n"

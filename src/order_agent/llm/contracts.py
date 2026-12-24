@@ -3,6 +3,7 @@
 本模块只回答"长什么样"，不含任何实现逻辑：
 - Message：内部统一的消息形状（OpenAI 兼容）
 - ToolCallRequest / TokenUsage / ChatResponse：一次调用的结果
+- ChatDelta / ChatStreamEnd / StreamEvent：流式输出的增量与终态事件
 - LLMProvider：出站端口协议（Port）
 
 约束：不 import runtime/ agent/ mcp/ 模块，也不依赖任何厂商 SDK。
@@ -10,7 +11,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import (
     Any,
@@ -103,6 +104,33 @@ class ChatResponse:
         return self.content or ""
 
 
+@dataclass(frozen=True, slots=True)
+class ChatDelta:
+    """流式输出中的一段增量文本。
+
+    Attributes:
+        content: 增量文本片段，恒非空。
+    """
+
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChatStreamEnd:
+    """流式输出的终态事件：携带累积完成的完整响应。
+
+    Attributes:
+        response: 与 :class:`ChatResponse` 同构的完整结果：
+            content 为全部增量拼接后的正文，tool_calls 按 index 聚合归一。
+    """
+
+    response: ChatResponse
+
+
+# 流式事件：增量文本片段 或 终态事件（正常流以且仅以一个终态收尾）
+StreamEvent = ChatDelta | ChatStreamEnd
+
+
 @runtime_checkable
 class LLMProvider(Protocol):
     """LLM provider 协议（出站端口）。
@@ -137,6 +165,40 @@ class LLMProvider(Protocol):
             signal: 本轮中止信号；已中止时不应再发起请求，
                 返回 content=None、stop_reason="aborted" 的响应。
             **kwargs: 其余透传给服务端的请求字段。
+
+        Raises:
+            LLMError: 网络异常、HTTP 错误状态码或响应结构异常。
+        """
+        ...
+
+    def astream(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        signal: AbortSignal | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamEvent]:
+        """发起一轮流式对话，产出增量文本与终态响应。
+
+        正常路径以恰好一个 :class:`ChatStreamEnd` 收尾；aborted 时终态
+        stop_reason="aborted"、content 保留已收到的部分文本、tool_calls 为空。
+
+        Args:
+            messages: 对话历史，OpenAI 兼容形状。
+            tools: 可供模型调用的工具声明（OpenAI function calling 形状）。
+            tool_choice: 工具选择策略，如 "auto"。
+            temperature: 采样温度。
+            max_tokens: 最大生成 token 数。
+            signal: 本轮中止信号；已中止时不应再发起请求，直接产出
+                stop_reason="aborted" 的终态事件。
+            **kwargs: 其余透传给服务端的请求字段。
+
+        Yields:
+            ChatDelta（增量文本）或 ChatStreamEnd（终态）。
 
         Raises:
             LLMError: 网络异常、HTTP 错误状态码或响应结构异常。
