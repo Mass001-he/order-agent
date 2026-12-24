@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -34,14 +35,19 @@ LLM_ENV_KEYS = (
     "AGENT_PERMISSIONS",
     "AGENT_USER_ID",
     "MCP_DISABLED_SERVERS",
+    "APPROVAL_DB_PATH",
 )
 
 
 @pytest.fixture(autouse=True)
-def isolated_llm_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """隔离本机 .env：清空 LLM 环境变量并重置 Settings 缓存。"""
+def isolated_llm_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> Iterator[None]:
+    """隔离本机 .env：清空 LLM 环境变量、重定向审批库并重置 Settings 缓存。"""
     for key in LLM_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("APPROVAL_DB_PATH", str(tmp_path / "approvals.db"))
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

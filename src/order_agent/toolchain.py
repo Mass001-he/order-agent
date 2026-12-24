@@ -20,11 +20,13 @@ MCP 连接的生命周期由 :func:`toolchain_session` 托管：
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from .approvals.store import ApprovalStore
 from .mcp.config import ServerSpec, read_denied_tools, read_disabled_servers
 from .mcp.connection import Connector, connect_servers
 from .mcp.setup import DiscoveredServer, build_registry, normalize_tool_name
@@ -32,6 +34,7 @@ from .permissions import PermissionGrant, resolve_grants
 from .runtime.contracts import ExecutionContext
 from .runtime.executor import ToolRuntime
 from .runtime.registry import ToolDefinition, ToolRegistry, ToolSnapshot
+from .tools import build_fs_tools, build_shell_tools
 from .tools.local import LOCAL_DEPENDENCY, build_local_tools
 
 logger = logging.getLogger(__name__)
@@ -186,9 +189,14 @@ def build_toolchain(
     discovered: Sequence[DiscoveredServer] = (),
     *,
     include_local: bool = True,
+    include_shell: bool = False,
+    include_fs_tools: bool = False,
     allowlist: frozenset[str] | None = None,
     disabled_servers: frozenset[str] = frozenset(),
     denied_tools: frozenset[str] = frozenset(),
+    approval_store: ApprovalStore | None = None,
+    trace_id: str | None = None,
+    workspace: Path | None = None,
     user_id: str = DEFAULT_USER_ID,
     tenant_id: str = DEFAULT_TENANT_ID,
     env_path: Path | None = None,
@@ -198,12 +206,18 @@ def build_toolchain(
     Args:
         discovered: 已连接的 MCP Server（可为空）。
         include_local: 是否挂载本地画像工具。
+        include_shell: 是否挂载 local_shell（教学载体，默认不挂）。
+        include_fs_tools: 是否挂载只读文件工具（默认不挂）。
         allowlist: 权限白名单；None 表示按已挂载工具的声明全量授予。
         disabled_servers: 启动时就被禁用的 MCP Server 名。
         denied_tools: 被策略拉黑的工具名；命中的工具不进快照、不授予权限。
+        approval_store: 审批存储；传给运行时做闸门 6/7 的凭证原子消费。
+        trace_id: 会话追踪 ID；None 时自动生成。
+        workspace: 新工具的工作区根目录（shell cwd 与只读文件沙箱）。
         user_id: 会话用户标识。
         tenant_id: 会话租户标识。
-        env_path: .env 文件位置；用于运行时轮询禁用名单。
+        env_path: .env 文件位置；用于运行时轮询禁用名单，
+            也用于 shell 子进程环境剥离。
 
     Returns:
         装配好的工具链。
@@ -242,6 +256,22 @@ def build_toolchain(
             healthy.add(LOCAL_DEPENDENCY)
             candidates.append(tool)
 
+    # 教学载体默认不挂：shell 与只读文件工具由显式开关控制
+    extra_local: list[ToolDefinition] = []
+    if include_fs_tools:
+        extra_local.extend(build_fs_tools(workspace))
+    if include_shell:
+        extra_local.extend(build_shell_tools(workspace=workspace, env_file=env_path))
+    for tool in extra_local:
+        if tool.name in routes:
+            logger.warning("工具名冲突，跳过本地工具: %s", tool.name)
+            continue
+        if _is_denied_name(tool.name, denied_tools):
+            tool = replace(tool, policy=replace(tool.policy, denied=True))
+        registry.register(tool)
+        routes[tool.name] = tool.version
+        candidates.append(tool)
+
     # 被策略拉黑的工具直接摘掉：模型看不见它们，也不会再去调必然被拒的工具
     denied_names = {tool.name for tool in candidates if tool.policy.denied}
     if denied_names:
@@ -259,11 +289,16 @@ def build_toolchain(
     enabled = {name: True for name in final_routes}
 
     snapshot = registry.snapshot(final_routes, enabled)
-    runtime = ToolRuntime(enabled, healthy_dependencies=healthy)
+    runtime = ToolRuntime(
+        enabled,
+        healthy_dependencies=healthy,
+        approval_store=approval_store,
+    )
     context = ExecutionContext(
         user_id=user_id,
         tenant_id=tenant_id,
         permissions=grants.permissions,
+        trace_id=trace_id or uuid.uuid4().hex,
     )
 
     logger.info(
@@ -293,10 +328,15 @@ async def toolchain_session(
     specs: Sequence[ServerSpec],
     *,
     include_local: bool = True,
+    include_shell: bool = False,
+    include_fs_tools: bool = False,
     include_mcp: bool = True,
     allowlist: frozenset[str] | None = None,
     disabled_servers: frozenset[str] = frozenset(),
     denied_tools: frozenset[str] | None = None,
+    approval_store: ApprovalStore | None = None,
+    trace_id: str | None = None,
+    workspace: Path | None = None,
     user_id: str = DEFAULT_USER_ID,
     tenant_id: str = DEFAULT_TENANT_ID,
     degrade_on_mcp_failure: bool = True,
@@ -309,10 +349,15 @@ async def toolchain_session(
     Args:
         specs: MCP Server 配置。
         include_local: 是否挂载本地画像工具。
+        include_shell: 是否挂载 local_shell（默认不挂）。
+        include_fs_tools: 是否挂载只读文件工具（默认不挂）。
         include_mcp: 是否连接 MCP Server。
         allowlist: 权限白名单；None 表示不限制。
         disabled_servers: 启动时就被禁用的 MCP Server 名。
         denied_tools: 被策略拉黑的工具名；None 表示从 .env 里读。
+        approval_store: 审批存储；传给运行时做闸门 6/7 的凭证消费。
+        trace_id: 会话追踪 ID；None 时自动生成。
+        workspace: 新工具的工作区根目录。
         user_id: 会话用户标识。
         tenant_id: 会话租户标识。
         degrade_on_mcp_failure: MCP 全挂时是否降级为"只用本地工具"继续跑。
@@ -349,9 +394,14 @@ async def toolchain_session(
         chain = build_toolchain(
             servers,
             include_local=include_local,
+            include_shell=include_shell,
+            include_fs_tools=include_fs_tools,
             allowlist=allowlist,
             disabled_servers=disabled_servers,
             denied_tools=denied_tools,
+            approval_store=approval_store,
+            trace_id=trace_id,
+            workspace=workspace,
             user_id=user_id,
             tenant_id=tenant_id,
             env_path=env_path,

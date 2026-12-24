@@ -15,3 +15,6 @@ wheels/
 
 # 本地 MCP 配置（可能直接写了 token）
 mcp.local.json
+
+# 本地运行时数据（审批库等）
+var/

@@ -5,14 +5,17 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from order_agent import main as main_module
-from order_agent.llm.contracts import ChatResponse, Message
+from order_agent.llm.contracts import ChatResponse, Message, ToolCallRequest
 from order_agent.toolchain import build_toolchain
 
 # ---------------------------------------------------------------- 假 LLM
@@ -90,7 +93,10 @@ def _patch_toolchain(
         captured.append(kwargs)
         chain = build_toolchain(
             include_local=kwargs.get("include_local", True),
+            include_shell=kwargs.get("include_shell", False),
+            include_fs_tools=kwargs.get("include_fs_tools", False),
             allowlist=kwargs.get("allowlist"),
+            approval_store=kwargs.get("approval_store"),
         )
         yield chain
 
@@ -258,3 +264,175 @@ def test_reset_command_clears_the_agent_session(
 
     out = capsys.readouterr().out
     assert "已重置会话" in out
+
+
+# --------------------------------------------------- shell / fs / 审批库开关
+
+
+def test_default_mode_does_not_mount_shell_or_fs_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """教学载体默认不挂载：两个开关默认 False。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    _patch_llm(monkeypatch)
+    captured = _patch_toolchain(monkeypatch)
+    monkeypatch.setattr("builtins.input", _make_input(["你好", "exit"]))
+
+    main_module.main([])
+
+    assert captured[0]["include_shell"] is False
+    assert captured[0]["include_fs_tools"] is False
+    assert "已挂载 2 个工具" in capsys.readouterr().out
+
+
+def test_enable_shell_flag_mounts_the_shell_tool(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--enable-shell 才挂上 local_shell，并标注需审批/需确认。"""
+    _patch_toolchain(monkeypatch)
+
+    main_module.main(["--local-only", "--enable-shell", "--list-tools"])
+
+    out = capsys.readouterr().out
+    assert "共挂载 3 个工具" in out
+    assert "local_shell" in out
+    assert "permission=shell:exec" in out
+    assert "需审批" in out
+    assert "需确认" in out
+
+
+def test_enable_fs_tools_flag_mounts_readonly_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--enable-fs-tools 挂上三个只读文件工具（fs:read）。"""
+    _patch_toolchain(monkeypatch)
+
+    main_module.main(["--local-only", "--enable-fs-tools", "--list-tools"])
+
+    out = capsys.readouterr().out
+    assert "共挂载 5 个工具" in out
+    for name in ("local_fs_read", "local_fs_list", "local_fs_grep"):
+        assert name in out
+    assert "permission=fs:read" in out
+
+
+def test_approval_db_flag_overrides_store_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """--approval-db 优先于 .env 的 APPROVAL_DB_PATH。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    _patch_llm(monkeypatch)
+    _patch_toolchain(monkeypatch)
+    created: list[Any] = []
+
+    class FakeStore:
+        def __init__(self, path: Any) -> None:
+            created.append(path)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(main_module, "SqliteApprovalStore", FakeStore)
+    monkeypatch.setattr("builtins.input", _make_input(["exit"]))
+    target = tmp_path / "custom-approvals.db"
+
+    main_module.main(["--local-only", "--approval-db", str(target)])
+
+    assert created == [target]
+
+
+def test_approval_db_defaults_to_env_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """不给 --approval-db 时读 APPROVAL_DB_PATH（conftest 指向 tmp_path）。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    _patch_llm(monkeypatch)
+    _patch_toolchain(monkeypatch)
+    created: list[Any] = []
+
+    class FakeStore:
+        def __init__(self, path: Any) -> None:
+            created.append(path)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(main_module, "SqliteApprovalStore", FakeStore)
+    monkeypatch.setattr("builtins.input", _make_input(["exit"]))
+
+    main_module.main(["--local-only"])
+
+    assert created == [tmp_path / "approvals.db"]
+
+
+def test_enable_shell_prompts_once_and_persists_consumed_records(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """--enable-shell 端到端：一次交互落两条记录（审批+确认）并都被消费。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    responses = [
+        ChatResponse(
+            content=None,
+            tool_calls=(
+                ToolCallRequest(
+                    id="call-shell-1",
+                    name="local_shell",
+                    arguments='{"command": "echo hello-from-shell"}',
+                ),
+            ),
+        ),
+        _text_response("命令已执行。"),
+    ]
+    created: list[FakeLLM] = []
+
+    def factory(settings: Any, quota: Any = None) -> FakeLLM:
+        client = FakeLLM(responses)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(main_module, "create_llm", factory)
+    _patch_toolchain(monkeypatch)
+    db_path = tmp_path / "e2e-approvals.db"
+    # 输入顺序：用户提问 -> 一次审批确认 y -> 退出
+    monkeypatch.setattr(
+        "builtins.input", _make_input(["帮我执行 echo", "y", "exit"])
+    )
+
+    main_module.main(
+        ["--local-only", "--enable-shell", "--approval-db", str(db_path)]
+    )
+
+    out = capsys.readouterr().out
+    assert "助手> 命令已执行。" in out
+    assert "hello-from-shell" in out
+
+    tool_messages = [
+        m for m in created[0].requests[1]["messages"] if m.get("role") == "tool"
+    ]
+    payload = json.loads(tool_messages[0]["content"])
+    assert payload["exit_code"] == 0
+    assert "hello-from-shell" in payload["output"]
+    assert payload["classification"] == "read"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT channel, status, decided_by, tool_name, user_id, tenant_id "
+            "FROM tool_approvals"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 2
+    assert {row[0] for row in rows} == {"approval", "confirmation"}
+    assert all(row[1] == "consumed" for row in rows)
+    assert all(row[2] == "cli:user" for row in rows)
+    assert all(row[3] == "local_shell" for row in rows)
+    assert all(row[4] == "cust-1001" for row in rows)
+    assert all(row[5] == "demo-tenant" for row in rows)

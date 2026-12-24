@@ -2,7 +2,7 @@
 
 基于 MCP 的智能点单助手（开发中）。
 
-当前进度：**第 9 步 —— MCP 接入**。已支持多 provider 配置切换、纯对话模式、运行时数据契约、工具注册表、八道闸门、本地工具、AgentLoop 工具调用链路，以及 MCP Server 的连接与工具装配。
+当前进度：**第 10 步 —— 本地 shell 教学工具 + 只读文件工具 + 审批落库**。已支持多 provider 配置切换、纯对话模式、运行时数据契约、工具注册表、八道闸门、本地工具、AgentLoop 工具调用链路、MCP Server 的连接与工具装配，以及带审批落库的本地 shell 教学工具与只读文件工具。
 
 LLM 接入层已完成 **P0：异步统一入口** 改造：`llm/` 是全项目唯一的模型调用入口，
 Agent 层只依赖项目自有协议，不再直接依赖任何厂商 SDK。
@@ -12,6 +12,10 @@ Agent 层只依赖项目自有协议，不再直接依赖任何厂商 SDK。
 
 每个工具都带一份 `ToolPolicy`（副作用分类 / 风险 / 权限 / 超时 / 重试 / 依赖），
 策略决定了它要不要审批、要不要你当场点头、失败后能不能自动重试。
+
+本地 shell 教学工具（`local_shell`）和只读文件工具（`local_fs_read` / `local_fs_list` / `local_fs_grep`）
+**默认不挂载**，分别用 `--enable-shell` 与 `--enable-fs-tools` 显式开启；
+每次审批决策都会落库留痕（SQLite 开发用，生产建议 PostgreSQL，见下面“审批落库”）。
 
 ## 环境准备
 
@@ -62,6 +66,17 @@ order-agent --user-id cust-2002
 
 # 指定 MCP 配置文件位置（默认项目根目录的 mcp.json）
 order-agent --mcp-config ./mcp.json
+
+# ---- 本地教学工具（默认不挂载，需要显式开启）----
+
+# 挂载本地 shell 教学工具（所有命令都要审批 + 用户确认）
+order-agent --local-only --enable-shell
+
+# 挂载三个只读文件工具（local_fs_read / local_fs_list / local_fs_grep）
+order-agent --local-only --enable-fs-tools
+
+# 指定审批记录库路径（默认 var/approvals.db，也可用 .env 的 APPROVAL_DB_PATH）
+order-agent --local-only --enable-shell --approval-db ./var/approvals.db
 ```
 
 对话过程中输入 `/reset` 可以清空对话历史与配额账本，开启一段新会话：
@@ -227,6 +242,8 @@ MCP_DENIED_TOOLS=create-order,draw-lottery
 | `profile:read` | 本地用户画像（城市、区域、饮品偏好） |
 | `coffee:read` / `coffee:order` / `coffee:coupon` / `coffee:profile:write` | 瑞幸的读 / 下单 / 优惠券 / 资料 |
 | `mcd:read` / `mcd:order` / `mcd:coupon` / `mcd:profile:write` | 麦当劳的读 / 下单 / 优惠券 / 资料 |
+| `shell:exec` | 本地 shell 教学工具（所有命令都需审批 + 确认） |
+| `fs:read` | 只读文件工具（读文件 / 列目录 / 搜索，限定在工作区内） |
 
 `.env` 里可以这样配：
 
@@ -301,6 +318,69 @@ ToolPolicy(
 `commit` / `unknown` 这类不可逆动作才额外要求你当场点头。
 两者互不替代：审批过了不代表用户确认了。
 
+## 本地教学工具（shell / 只读文件）
+
+### 本地 shell 工具（对齐 pi agent）
+
+`local_shell`（`tools/shell.py`）参考 pi agent 的 shell 工具实现，**默认不挂载**，`--enable-shell` 开启：
+
+- 入参是单个 `command` 字符串，由系统 shell 执行（Windows 用 PowerShell，其余用 `/bin/sh`）；
+- `stdout` 与 `stderr` 合并，回执做尾部截断（最多 2000 行 / 50KB），完整输出落盘为私有临时文件（0o600），路径一并返回；
+- 超时杀整个进程树（Windows `taskkill /F /T`，POSIX 杀进程组）；执行层走 `ShellOperations` 协议 + `SpawnHook`，测试可直接注入假后端；
+- 子进程环境剥离密钥类变量（`*_KEY` / `*_TOKEN` / `*_SECRET` / `*_PASSWORD` / `*_CREDENTIAL`），不把 API key 泄给命令；
+- PowerShell 下强制 UTF-8 输出并回填 `$LASTEXITCODE`，信号退出码按 `128+signum` 归一；
+- 非 0 退出码不算执行失败：`is_error=False`，退出码放在 `exit_code` 字段里返回给模型。
+
+静态策略是项目里最严的一档：`effect="unknown"`、`risk="high"`、`permission="shell:exec"`、`max_retries=0`
+——所有命令都要审批与确认，永不自动重试。
+
+命令分类器（`approvals/classifier.py`）把命令分成 `read` / `write` / `dangerous` 三档：
+14 条危险正则优先，其次读白名单首词（`ls` / `cat` / `type` / `echo` / `pwd` 等且不含管道重定向元字符），其余算 `write`。
+分类器只用于审计标签和交互提示：`dangerous` 要求输入大写 `YES` 才放行，通常 `y/N`；
+**它不是安全边界**——真正的门槛是“所有命令一律审批 + 确认”。
+
+### 只读文件工具
+
+`local_fs_read` / `local_fs_list` / `local_fs_grep`（`tools/fs_*.py`，`build_fs_tools` 装配），**默认不挂载**，`--enable-fs-tools` 开启：
+
+- `WorkspaceScope` 用 `realpath` 解析后校验目标必须落在工作区内，拒绝 `..` 越界与 symlink 逃逸；
+- `fs_read` 单文件上限 2MB 并支持起止行片段；`fs_list` 目录优先排序，最多 200 条；
+  `fs_grep` 跳过 `.git` 等目录与二进制文件，单文件上限 1MB，命中行截断到 200 字符，最多 200 条；
+- 策略统一 `effect="read"` / `risk="low"` / `permission="fs:read"`，免审批、可自动重试。
+
+## 审批落库
+
+审批与确认的决策通过 `approvals/` 子包落库（不依赖 runtime / agent）：
+
+| 模块 | 职责 |
+| --- | --- |
+| `contracts.py` | `ApprovalRecord` / `ApprovalRequest` / `ConsumeResult` / `ApprovalPending` 等契约 |
+| `digest.py` | 参数规范化序列化与 `args_digest`（sha256，顺序无关、值敏感） |
+| `schema.sql` | 表结构：11 个参考字段 + 审计扩展列 + 3 个索引 |
+| `store.py` | `ApprovalStore` 协议 + `SqliteApprovalStore`（开发用）+ `InMemoryApprovalStore`（测试用） |
+| `classifier.py` | shell 命令三档分类（仅审计提示） |
+| `gate.py` | `StoreBackedGate`：先写 pending 记录，再落最终决定 |
+
+审批记录包含 11 个参考字段：`id` / `trace_id` / `tool_call_id` / `tool_name` / `context_json` /
+`args_json` / `args_digest` / `status` / `expires_at` / `decided_by` / `created_at`，
+另加 `channel`（`approval` / `confirmation` 双通道）、`risk_level`、`classification`、`matched_rule`、`reason` 等审计列。
+
+> **存储选型**：SQLite 只用于本地开发与演示。生产环境建议 PostgreSQL——理由见 `approvals/store.py` 模块注释
+> （多实例并发写、行级锁与原子状态迁移、审计数据保留与权限分离、高可用备份等）。`ApprovalStore` 是协议，换库只换实现。
+
+状态机与凭证安全：
+
+- 状态流转：`pending → approved → consumed`；`pending → rejected`；`pending | approved → expired`（按 `expires_at`）；
+- 凭证绑定 `(tool_name, args_digest, channel)`：换参数、换工具、换通道都不匹配（防篡改）；
+- 消费是**原子**的：`UPDATE ... WHERE id=? AND status='approved' AND expires_at > ?` 且 rowcount 必须为 1，
+  同一张凭证只能执行一次（防重放，并发下也只有一个成功）；
+- 配置了审批存储时，Runtime 的闸门 6/7 在执行前一刻才从库里原子消费凭证；没配存储时保持内存 `call_id` 集合模式；
+- 异步审批：gate 没有交互 prompter 时会写入 `pending` 记录并抛 `ApprovalPending`，AgentLoop 回给模型
+  `APPROVAL_PENDING`（`retry_scope="after_recovery"`，不计入同参重调预算）；外部 `store.decide(...)` 批准后，
+  模型用同样的参数再调一次即可直接放行并原子消费。
+
+审批库路径优先级：`--approval-db` > `.env` 的 `APPROVAL_DB_PATH` > 项目根 `var/approvals.db`（`var/` 已在 `.gitignore`）。
+
 ## 运行时八道闸门
 
 一次工具调用必须依次通过八道闸门，任何一道不过就短路返回错误结果：
@@ -315,6 +395,9 @@ ToolPolicy(
 | 6 | `APPROVAL_REQUIRED` | 缺少一次性人工审批凭证 |
 | 7 | `CONFIRMATION_REQUIRED` | 缺少用户当场确认记录 |
 | 8 | `DEPENDENCY_UNAVAILABLE` | 前置依赖不健康 |
+
+配置审批存储（`approval_store`）后，闸门 6/7 的凭证校验推迟到执行前一刻：`invoke` 里依次检查并
+**原子消费**库内 `approved` 且未过期的凭证，消费失败按闸门 6/7 短路返回，同参重放被自动拒绝。
 
 ## 失败重试
 
@@ -423,6 +506,9 @@ token 估算走字符启发式（CJK 1 字 ≈ 1 token，其余 4 字符 ≈ 1 t
 `AGENT_CALL_RETRY_BUDGET`（默认 2）次，超了直接回一条 `RETRY_BUDGET_EXCEEDED`，不再执行。
 参数按 key 排序后序列化，`{"a":1,"b":2}` 与 `{"b":2,"a":1}` 算同一次调用。
 
+审批挂起（`APPROVAL_PENDING`）是“等外部批准”不是执行失败：它不计入这里的同参重调预算，
+批准后同参重调不占额度。
+
 ### MCP 错误四层分类
 
 远端 MCP 的故障按性质分四层（`mcp/errors.py`），分层决定了能不能重试：
@@ -444,15 +530,17 @@ token 估算走字符启发式（CJK 1 字 ≈ 1 token，其余 4 字符 ≈ 1 t
 uv run pytest
 ```
 
-测试全部 mock 掉 LLM 调用，不联网：`llm/` 层用 `httpx.MockTransport` 拦截请求，
-其余用例直接用假 provider。
+当前共 438 个用例（Windows 下 1 个 symlink 用例因权限自动跳过）。测试全部 mock 掉 LLM 调用，不联网：
+`llm/` 层用 `httpx.MockTransport` 拦截请求，其余用例直接用假 provider。
+shell 执行测试真实起子进程（`echo` / 退出码 / 超时 / 截断落盘），
+审批链路测试对 SQLite 与内存两种 store 参数化跑同一套用例。
 
 ## 目录结构
 
 ```
 src/order_agent/
 ├── agent/          # Agent 层
-│   ├── loop.py      # BASE_SYSTEM_PROMPT / SCENARIO_HINT / AgentLoop（多轮上下文 + 审批/确认钩子）
+│   ├── loop.py      # BASE_SYSTEM_PROMPT / SCENARIO_HINT / AgentLoop（多轮上下文 + 审批/确认钩子 + APPROVAL_PENDING 异步挂起）
 │   ├── prompts.py   # SYSTEM_PROMPT
 │   └── tool_call_adapter.py # parse_tool_calls / to_provider_tool_message（模型侧消息协议翻译）
 ├── llm/            # 模型访问端口（Port）与提供商适配器（Adapter），全项目唯一的模型调用入口
@@ -471,15 +559,27 @@ src/order_agent/
 │   ├── handler.py  # make_mcp_handler（远端调用 -> 内部 handler）
 │   ├── normalize.py# provider_tool_name / normalize_mcp_result（结果归一化）
 │   └── setup.py    # JsonSchemaInput / build_registry（远端工具 -> ToolDefinition + ToolPolicy）
+├── approvals/      # 审批子包（不依赖 runtime / agent）
+│   ├── classifier.py # shell 命令三档分类（仅审计标签与交互提示）
+│   ├── contracts.py  # ApprovalRecord / ApprovalRequest / ConsumeResult / ApprovalPending
+│   ├── digest.py     # canonical_args_json / args_digest（凭证绑定）
+│   ├── gate.py       # StoreBackedGate（先写 pending 再落决定）
+│   ├── schema.sql    # 审批表结构（11 参考字段 + 审计扩展列 + 索引）
+│   └── store.py      # ApprovalStore 协议 + SqliteApprovalStore + InMemoryApprovalStore
 ├── runtime/        # 数据契约与异常（无运行时逻辑）
 │   ├── contracts.py # StrictModel / ToolCall / ToolResultMessage / ExecutionContext / RetryScope
 │   ├── policy.py   # ToolPolicy：effect 主轴 + 派生语义（幂等 / 重试 / 审批 / 审计 / 锁）
 │   ├── registry.py  # ToolDefinition / ToolRegistry / ToolSnapshot
-│   └── executor.py  # ToolRuntime：八道闸门 + 有限重试
+│   └── executor.py  # ToolRuntime：八道闸门 + 有限重试 + 审批凭证原子消费
 ├── tools/          # 工具实现
-│   └── local.py    # 本地画像工具（build_local_tools）
+│   ├── local.py    # 本地画像工具（build_local_tools）
+│   ├── shell.py    # 本地 shell 教学工具（local_shell，全部审批 + 确认）
+│   ├── fs_scope.py # WorkspaceScope：工作区 realpath 沙箱
+│   ├── fs_read.py  # local_fs_read 只读文件
+│   ├── fs_list.py  # local_fs_list 列目录
+│   └── fs_grep.py  # local_fs_grep 文本搜索
 ├── config.py       # Settings（pydantic）+ .env 加载
 ├── permissions.py  # 权限白名单解析与授予（PermissionGrant）
-├── toolchain.py    # 本地 + MCP 工具链装配与 MCP 连接会话
-└── main.py         # 命令行入口：四种模式 / --check / --list-tools / --allow-permission
+├── toolchain.py    # 本地 + MCP 工具链装配与 MCP 连接会话（含 shell / fs 开关与审批存储注入）
+└── main.py         # 命令行入口：四种模式 / --check / --list-tools / --enable-shell / --enable-fs-tools / --approval-db
 ```

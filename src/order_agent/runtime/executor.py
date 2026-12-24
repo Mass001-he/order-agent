@@ -28,6 +28,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from ..approvals.digest import args_digest
+from ..approvals.store import ApprovalStore
 from .contracts import (
     ExecutionContext,
     RetryScope,
@@ -56,6 +58,7 @@ class ToolRuntime:
         self,
         enabled: MutableMapping[str, bool],
         healthy_dependencies: set[str],
+        approval_store: ApprovalStore | None = None,
     ) -> None:
         """初始化运行时。
 
@@ -64,9 +67,12 @@ class ToolRuntime:
                 快照生成之后再把某个工具关掉，这里依然能立刻拦下（TOCTOU 防护）。
             healthy_dependencies: 当前健康的前置依赖名集合。**存引用**，
                 可在运行时增删。
+            approval_store: 审批存储；非空时闸门 6/7 改为在库内原子消费凭证
+                （防重放 / 防篡改），不再信任内存 call_id 集合。
         """
         self._enabled = enabled
         self._healthy_dependencies = healthy_dependencies
+        self._approval_store = approval_store
 
     def set_tool_enabled(self, name: str, enabled: bool) -> None:
         """运行时开关一个工具。
@@ -111,7 +117,71 @@ class ToolRuntime:
         prepared = self._prepare(snapshot, call, context)
         if isinstance(prepared, ToolResultMessage):
             return prepared
+        # 闸门 6/7 的凭证核验：配置了审批存储时，执行前一刻原子消费库内凭证
+        rejection = await self._consume_credentials(prepared, call, context)
+        if rejection is not None:
+            return rejection
         return await self._execute(prepared, call, context)
+
+    async def _consume_credentials(
+        self,
+        prepared: _Prepared,
+        call: ToolCall,
+        context: ExecutionContext,
+    ) -> ToolResultMessage | None:
+        """闸门 6/7（存储模式）：原子消费审批/确认凭证。
+
+        凭证绑定键是 (tool_name, args_digest, channel, user_id, tenant_id,
+        trace_id) 而不是 call_id：模型换 call_id 重调同参也只会匹配同一张凭证
+        （消费后即失效）；换参数或换用户/租户/会话都会不命中。
+
+        Returns:
+            未配置存储或凭证齐全时返回 None；否则返回对应错误结果。
+        """
+        store = self._approval_store
+        if store is None:
+            return None
+        tool = prepared.tool
+        policy = tool.policy
+        digest = args_digest(call.arguments)
+
+        if policy.needs_approval:
+            result = store.consume(
+                tool_name=tool.name,
+                args_digest=digest,
+                channel="approval",
+                tool_call_id=call.id,
+                user_id=context.user_id,
+                tenant_id=context.tenant_id,
+                trace_id=context.trace_id,
+            )
+            if not result.ok:
+                return self._error(
+                    call,
+                    tool,
+                    "APPROVAL_REQUIRED",
+                    f"工具需要人工审批凭证: {tool.name}",
+                )
+
+        if policy.needs_confirmation:
+            result = store.consume(
+                tool_name=tool.name,
+                args_digest=digest,
+                channel="confirmation",
+                tool_call_id=call.id,
+                user_id=context.user_id,
+                tenant_id=context.tenant_id,
+                trace_id=context.trace_id,
+            )
+            if not result.ok:
+                return self._error(
+                    call,
+                    tool,
+                    "CONFIRMATION_REQUIRED",
+                    f"工具需要用户确认: {tool.name}",
+                )
+
+        return None
 
     def _prepare(
         self,
@@ -175,23 +245,26 @@ class ToolRuntime:
                 f"缺少权限: {policy.permission}",
             )
 
-        # 闸门 6：需要审批的工具必须持有一次性人工审批凭证
-        if policy.needs_approval and call.id not in context.approved_call_ids:
-            return self._error(
-                call,
-                tool,
-                "APPROVAL_REQUIRED",
-                f"工具需要人工审批凭证: {tool.name}",
-            )
+        # 闸门 6/7：内存凭证模式（未配置审批存储时）。
+        # 配置了审批存储时，凭证在执行前一刻由 _consume_credentials 原子消费。
+        if self._approval_store is None:
+            # 闸门 6：需要审批的工具必须持有一次性人工审批凭证
+            if policy.needs_approval and call.id not in context.approved_call_ids:
+                return self._error(
+                    call,
+                    tool,
+                    "APPROVAL_REQUIRED",
+                    f"工具需要人工审批凭证: {tool.name}",
+                )
 
-        # 闸门 7：需要用户确认的工具必须持有确认记录
-        if policy.needs_confirmation and call.id not in context.confirmed_call_ids:
-            return self._error(
-                call,
-                tool,
-                "CONFIRMATION_REQUIRED",
-                f"工具需要用户确认: {tool.name}",
-            )
+            # 闸门 7：需要用户确认的工具必须持有确认记录
+            if policy.needs_confirmation and call.id not in context.confirmed_call_ids:
+                return self._error(
+                    call,
+                    tool,
+                    "CONFIRMATION_REQUIRED",
+                    f"工具需要用户确认: {tool.name}",
+                )
 
         # 闸门 8：前置依赖是否健康
         missing = [

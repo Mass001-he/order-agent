@@ -26,6 +26,7 @@ import json
 from collections.abc import Callable
 from dataclasses import replace
 
+from ..approvals.contracts import ApprovalPending
 from ..llm.contracts import LLMProvider, Message, to_assistant_message
 from ..llm.errors import LLMError
 from ..llm.quota import LLMQuota
@@ -278,7 +279,12 @@ class AgentLoop:
                 and call.id not in context.confirmed_call_ids
             )
             if need_approval or need_confirmation:
-                if not self._grant(call, tool, need_approval, need_confirmation):
+                try:
+                    granted = self._grant(call, tool, need_approval, need_confirmation)
+                except ApprovalPending:
+                    # 异步审批：请求已落库等待决定；不计入同参重调预算
+                    return self._pending(call)
+                if not granted:
                     return self._denied(call, need_approval)
                 # 放行只对这一次调用生效
                 if need_approval:
@@ -330,29 +336,61 @@ class AgentLoop:
         need_approval: bool,
         need_confirmation: bool,
     ) -> bool:
-        """向审批方或用户取得放行。
-    
-        审批与确认是两条独立通道，但都指向"人"时一次交互即可同时满足：
-        审批凭证签发即代表用户在场并点头。
-    
+        """向审批方与用户取得放行。
+
+        审批与确认是两条独立通道：
+        - 两者是同一个交互 gate（同步 CLI）时，一次点头同时满足两条通道；
+        - 两者是不同对象（例如异步审批器 + 用户确认）时，必须各自通过，
+          不允许审批顶替确认；
+        - 只提供了一方回调（未提供另一方）时，由该回调作为单一 gate 同时满足。
+
         Args:
             call: 模型发出的工具调用。
             tool: 工具定义。
             need_approval: 是否需要审批凭证。
             need_confirmation: 是否需要用户确认。
-    
+
         Returns:
             True 表示放行。
         """
-        if need_approval and self._approver is not None:
-            return bool(self._approver(call, tool))
-        if need_confirmation and self._confirmer is not None:
-            return bool(self._confirmer(call, tool))
-        if self._approver is not None:
-            return bool(self._approver(call, tool))
-        if self._confirmer is not None:
-            return bool(self._confirmer(call, tool))
-        return False
+        if need_approval and need_confirmation:
+            if self._approver is not None and self._confirmer is not None:
+                if self._approver is self._confirmer:
+                    return bool(self._approver(call, tool))
+                return bool(self._approver(call, tool)) and bool(
+                    self._confirmer(call, tool)
+                )
+            gate = self._approver or self._confirmer
+            return gate is not None and bool(gate(call, tool))
+        if need_approval:
+            return self._approver is not None and bool(self._approver(call, tool))
+        if need_confirmation:
+            return self._confirmer is not None and bool(self._confirmer(call, tool))
+        return True
+
+    def _pending(self, call: ToolCall) -> ToolResultMessage:
+        """构造"审批等待中"的工具结果（异步审批场景）。"""
+        message = (
+            f"操作已提交审批，等待决定后重试；本次不执行：{call.name}。"
+        )
+        return ToolResultMessage(
+            tool_call_id=call.id,
+            tool_name=call.name,
+            content=json.dumps(
+                {
+                    "code": "APPROVAL_PENDING",
+                    "message": message,
+                    "retry_scope": "after_recovery",
+                },
+                ensure_ascii=False,
+            ),
+            is_error=True,
+            error=ToolError(
+                code="APPROVAL_PENDING",
+                message=message,
+                retry_scope="after_recovery",
+            ),
+        )
     
     def _denied(self, call: ToolCall, need_approval: bool) -> ToolResultMessage:
         """构造"未获放行"的工具结果，让模型知道自己该改口。"""

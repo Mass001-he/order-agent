@@ -14,6 +14,9 @@
 - --allow-permission：权限白名单，可重复
 - --user-id：会话用户标识
 - --mcp-config：MCP 配置文件路径
+- --enable-shell：挂载教学载体 local_shell（默认不挂）
+- --enable-fs-tools：挂载只读文件工具（默认不挂）
+- --approval-db：审批记录库路径（SQLite 开发用，生产建议 PostgreSQL）
 """
 
 from __future__ import annotations
@@ -24,11 +27,19 @@ import json
 import logging
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from .agent.loop import AgentLoop
 from .agent.prompts import SYSTEM_PROMPT
+from .approvals import (
+    ApprovalStore,
+    GateDecisionInfo,
+    SqliteApprovalStore,
+    StoreBackedGate,
+)
 from .config import (
+    PROJECT_ROOT,
     SUPPORTED_PROVIDERS,
     ConfigurationError,
     Settings,
@@ -136,6 +147,24 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="mcp_config",
         default=str(DEFAULT_CONFIG_PATH),
         help=f"MCP 配置文件路径（默认 {DEFAULT_CONFIG_PATH}）",
+    )
+    parser.add_argument(
+        "--enable-shell",
+        action="store_true",
+        dest="enable_shell",
+        help="挂载 local_shell 教学载体工具（默认不挂载）",
+    )
+    parser.add_argument(
+        "--enable-fs-tools",
+        action="store_true",
+        dest="enable_fs_tools",
+        help="挂载只读文件工具 local_fs_read/local_fs_list/local_fs_grep（默认不挂载）",
+    )
+    parser.add_argument(
+        "--approval-db",
+        metavar="PATH",
+        dest="approval_db",
+        help="审批记录库路径（默认读 APPROVAL_DB_PATH，留空用项目根 var/approvals.db）",
     )
     return parser
 
@@ -296,19 +325,43 @@ def _load_specs(
     return apply_disabled_servers(specs, disabled_servers)
 
 
-def _make_gate(label: str):
-    """构造交互式放行器。
+def _make_prompter():
+    """构造落库 gate 的交互提示函数。
 
-    Args:
-        label: 提示语里的标签，比如"高风险操作"或"不可逆操作"。
+    审批与确认通道合并为一次交互；shell 命令被分类为 dangerous 时
+    要求输入大写 YES 才能放行。
 
     Returns:
-        (调用, 工具) -> 是否放行 的可调用对象。
+        (调用, 工具, 展示信息) -> 是否同意 的可调用对象。
     """
 
-    def gate(call: ToolCall, tool: ToolDefinition) -> bool:
+    def prompt(
+        call: ToolCall,
+        tool: ToolDefinition,
+        info: GateDecisionInfo,
+    ) -> bool:
+        labels: list[str] = []
+        if "approval" in info.channels:
+            labels.append("高风险操作")
+        if "confirmation" in info.channels:
+            labels.append("不可逆操作")
+        if info.classification == "dangerous":
+            labels.append("危险命令")
+        label = " / ".join(labels) or "操作"
+
         print(f"\n[{label}] {tool.name}（{tool.description or '无描述'}）")
+        if info.classification is not None:
+            rule = f"（规则 {info.matched_rule}）" if info.matched_rule else ""
+            print(f"命令分类：{info.classification}{rule}")
         print(f"参数：{json.dumps(call.arguments, ensure_ascii=False, default=str)}")
+        print(f"参数指纹：{info.args_digest[:12]}")
+        if info.classification == "dangerous":
+            try:
+                answer = input("危险命令：请输入 YES 确认执行？").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return False
+            return answer == "YES"
         try:
             answer = input("确认执行？(y/N) ").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -316,17 +369,50 @@ def _make_gate(label: str):
             return False
         return answer in ("y", "yes")
 
-    return gate
+    return prompt
 
 
-def _make_approver():
-    """构造交互式的审批凭证签发器。"""
-    return _make_gate("高风险操作")
+def _resolve_approval_db_path(
+    args_db: str | None,
+    settings: Settings,
+) -> Path:
+    """按优先级决定审批库路径：命令行 > .env > 项目根 var/approvals.db。"""
+    if args_db:
+        return Path(args_db)
+    configured = (settings.approval_db_path or "").strip()
+    if configured:
+        return Path(configured)
+    return PROJECT_ROOT / "var" / "approvals.db"
 
 
-def _make_confirmer():
-    """构造交互式的用户确认器（不可逆操作）。"""
-    return _make_gate("不可逆操作")
+def _make_store_gate(store: ApprovalStore, chain: ToolChain) -> StoreBackedGate:
+    """构造本次会话的落库审批 gate（同时用作 approver 与 confirmer）。
+
+    同一对象同时承担两条通道：AgentLoop 一次交互即完成审批 + 确认，
+    gate 根据 policy 需要把决定分别落进 approval / confirmation 两条记录。
+
+    Args:
+        store: 审批存储。
+        chain: 已装配的工具链（提供 trace_id 与上下文快照）。
+
+    Returns:
+        落库版交互 gate。
+    """
+    context = chain.context
+    return StoreBackedGate(
+        store,
+        user_id=context.user_id,
+        tenant_id=context.tenant_id,
+        trace_id=context.trace_id,
+        context_snapshot={
+            "user_id": context.user_id,
+            "tenant_id": context.tenant_id,
+            "permissions": sorted(context.permissions),
+            "trace_id": context.trace_id,
+        },
+        prompter=_make_prompter(),
+        decided_by="cli:user",
+    )
 
 
 def _print_banner(settings: Settings, model: str, chain: ToolChain) -> None:
@@ -386,11 +472,14 @@ async def _agent_session(
     settings: Settings,
     *,
     include_local: bool,
+    include_shell: bool,
+    include_fs_tools: bool,
     include_mcp: bool,
     allowlist: frozenset[str] | None,
     disabled_servers: frozenset[str],
     user_id: str,
     mcp_config_path: str,
+    approval_store: ApprovalStore,
 ) -> None:
     """Agent 模式：挂载工具链并进入交互对话。"""
     _, _, model = settings.resolve_llm()
@@ -412,9 +501,12 @@ async def _agent_session(
         async with toolchain_session(
             specs,
             include_local=include_local,
+            include_shell=include_shell,
+            include_fs_tools=include_fs_tools,
             include_mcp=include_mcp,
             allowlist=allowlist,
             disabled_servers=disabled_servers,
+            approval_store=approval_store,
             user_id=user_id,
             degrade_on_mcp_failure=include_local,
             on_notice=_notice,
@@ -424,14 +516,16 @@ async def _agent_session(
                 print("没有可用的工具，请检查 MCP 配置与权限白名单。")
                 return
 
+            # 审批与确认走同一个落库 gate：一次交互同时满足两条通道
+            gate = _make_store_gate(approval_store, chain)
             agent = AgentLoop(
                 llm,
                 chain.snapshot,
                 chain.runtime,
                 chain.context,
                 model=model,
-                approver=_make_approver(),
-                confirmer=_make_confirmer(),
+                approver=gate,
+                confirmer=gate,
                 snapshot_provider=chain.refresh,
                 quota=quota,
                 call_retry_budget=settings.agent_call_retry_budget,
@@ -447,6 +541,8 @@ async def _agent_session(
 async def _list_tools(
     *,
     include_local: bool,
+    include_shell: bool,
+    include_fs_tools: bool,
     include_mcp: bool,
     allowlist: frozenset[str] | None,
     disabled_servers: frozenset[str],
@@ -467,6 +563,8 @@ async def _list_tools(
     async with toolchain_session(
         specs,
         include_local=include_local,
+        include_shell=include_shell,
+        include_fs_tools=include_fs_tools,
         include_mcp=include_mcp,
         allowlist=allowlist,
         disabled_servers=disabled_servers,
@@ -532,6 +630,8 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     include_local, include_mcp = _resolve_modes(args)
+    include_shell = bool(args.enable_shell)
+    include_fs_tools = bool(args.enable_fs_tools)
     allowlist = merge_allowlists(args.allow_permission, settings.agent_permissions)
     disabled_servers = parse_disabled_servers(settings.mcp_disabled_servers)
     user_id = args.user_id or settings.agent_user_id
@@ -541,6 +641,8 @@ def main(argv: list[str] | None = None) -> None:
             asyncio.run(
                 _list_tools(
                     include_local=include_local,
+                    include_shell=include_shell,
+                    include_fs_tools=include_fs_tools,
                     include_mcp=include_mcp,
                     allowlist=allowlist,
                     disabled_servers=disabled_servers,
@@ -567,21 +669,34 @@ def main(argv: list[str] | None = None) -> None:
     for noisy in ("httpx", "httpx2", "httpcore"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     try:
+        store = SqliteApprovalStore(
+            _resolve_approval_db_path(args.approval_db, settings)
+        )
+    except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
+        print(f"运行失败: {exc}")
+        return
+
+    try:
         asyncio.run(
             _agent_session(
                 settings,
                 include_local=include_local,
+                include_shell=include_shell,
+                include_fs_tools=include_fs_tools,
                 include_mcp=include_mcp,
                 allowlist=allowlist,
                 disabled_servers=disabled_servers,
                 user_id=user_id,
                 mcp_config_path=args.mcp_config,
+                approval_store=store,
             )
         )
     except (ConfigurationError, ValueError, NotImplementedError) as exc:
         print(f"配置错误: {exc}")
     except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
         print(f"运行失败: {exc}")
+    finally:
+        store.close()
 
 
 if __name__ == "__main__":

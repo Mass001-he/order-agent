@@ -147,6 +147,9 @@ class Settings(BaseModel):
     # 同一 (工具, 参数) 在一次会话内最多执行几次；
     # 超过后模型再原样重调也不再执行，防止语义重试无限循环
     agent_call_retry_budget: int = 2
+    # 审批记录库（SQLite 开发用；生产建议 PostgreSQL，理由见 approvals/store.py）
+    # 留空则用项目根下的 var/approvals.db
+    approval_db_path: str | None = None
 
     # ---- 其他 ----
     default_lat: float = 39.9087

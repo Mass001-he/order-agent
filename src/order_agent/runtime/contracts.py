@@ -151,6 +151,7 @@ class ExecutionContext:
         permissions: 本次授予的权限标识集合。
         approved_call_ids: 已获一次性人工审批凭证的调用 ID。
         confirmed_call_ids: 已获用户当场确认的调用 ID。
+        trace_id: 会话/轮次追踪 ID，贯穿审批记录与审计日志。
     """
 
     user_id: str
@@ -158,6 +159,7 @@ class ExecutionContext:
     permissions: frozenset[str]
     approved_call_ids: frozenset[str] = frozenset()
     confirmed_call_ids: frozenset[str] = frozenset()
+    trace_id: str = ""
 
 
 @dataclass(frozen=True)
