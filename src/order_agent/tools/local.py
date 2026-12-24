@@ -1,9 +1,9 @@
-"""本地工具：用户画像查询。
+"""本地工具：用户画像查询与转账。
 
-本模块提供两个"本地"（非 MCP）工具，用来在没有外部依赖的情况下
-跑通完整的工具调用链路：注册 -> 闸门 -> 执行 -> 出参校验。
-
-约束：只读内存中的静态画像，不访问网络、不写数据库。
+本模块提供"本地"（非 MCP）工具，用来在没有外部依赖的情况下
+跑通完整的工具调用链路：注册 -> 闸门 -> 业务预检查 -> 执行 -> 出参校验。
+其中画像工具只读内存中的静态画像；转账工具见 tools/transfer.py，
+只操作进程内 mock 账户，不访问网络、不写数据库。
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from ..runtime.contracts import (
 )
 from ..runtime.policy import ToolPolicy
 from ..runtime.registry import ToolDefinition
+from .transfer import build_transfer_tool
 
 # 本地画像库的依赖名：运行时闸门 8 用它判断本地工具的前置依赖是否健康
 LOCAL_DEPENDENCY = "local-profile-store"
@@ -119,7 +120,7 @@ def build_local_tools() -> tuple[ToolDefinition, ...]:
     """装配本地工具定义。
 
     Returns:
-        两个本地工具的 ToolDefinition。
+        三个本地工具（两个画像工具 + 一个转账工具）的 ToolDefinition。
     """
     return (
         ToolDefinition(
@@ -154,4 +155,5 @@ def build_local_tools() -> tuple[ToolDefinition, ...]:
             ),
             source="local",
         ),
+        build_transfer_tool(),
     )

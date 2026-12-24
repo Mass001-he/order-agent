@@ -222,3 +222,23 @@ class Handler(Protocol):
     ) -> Mapping[str, Any]:
         """执行工具并返回结果映射。"""
         ...
+
+
+@runtime_checkable
+class BusinessPrecheck(Protocol):
+    """工具业务预检查协议。
+
+    在 RBAC 之后、审批/确认之前执行，只做判定，不产生副作用：
+    - 返回 ``None`` 表示通过；
+    - 抛 :class:`ToolBusinessError` 表示业务拒绝，保留其 code / message /
+      retry_scope；
+    - 抛其它异常、或返回非 ``None`` 值都按 fail-closed 处理。
+    """
+
+    async def __call__(
+        self,
+        params: Mapping[str, Any],
+        context: ExecutionContext,
+    ) -> None:
+        """校验业务前置条件，不通过时抛 ToolBusinessError。"""
+        ...

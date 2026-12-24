@@ -266,11 +266,29 @@ def test_local_tools_are_registered_with_expected_metadata() -> None:
     """本地工具的权限、风险、超时、依赖与来源符合约定。"""
     tools = {tool.name: tool for tool in build_local_tools()}
 
-    assert set(tools) == {"local_get_user_location", "local_get_drink_preference"}
-    for tool in tools.values():
+    assert set(tools) == {
+        "local_get_user_location",
+        "local_get_drink_preference",
+        "local_transfer",
+    }
+    for name in ("local_get_user_location", "local_get_drink_preference"):
+        tool = tools[name]
         assert tool.policy.permission == "profile:read"
         assert tool.policy.risk == "low"
         assert tool.policy.effect == "read"
         assert tool.policy.timeout_s == 1.0
         assert tool.policy.dependencies == ("local-profile-store",)
         assert tool.source == "local"
+        assert tool.precheck is None
+
+    transfer = tools["local_transfer"]
+    assert transfer.policy.permission == "transfer:execute"
+    assert transfer.policy.risk == "high"
+    assert transfer.policy.effect == "commit"
+    assert transfer.policy.timeout_s == 3.0
+    assert transfer.policy.dependencies == ()
+    assert transfer.policy.needs_approval is True
+    assert transfer.policy.needs_confirmation is True
+    assert transfer.policy.max_retries == 0
+    assert transfer.source == "local"
+    assert transfer.precheck is not None

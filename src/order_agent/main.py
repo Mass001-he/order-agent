@@ -13,6 +13,7 @@
 - --provider / --model：临时切换 LLM（不写回 .env）
 - --allow-permission：权限白名单，可重复
 - --user-id：会话用户标识
+- --tenant-id：会话租户标识（决定转账工具操作哪个租户的账户）
 - --mcp-config：MCP 配置文件路径
 - --enable-shell：挂载教学载体 local_shell（默认不挂）
 - --enable-fs-tools：挂载只读文件工具（默认不挂）
@@ -143,6 +144,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="ID",
         dest="user_id",
         help="会话用户标识，决定本地画像工具查谁的画像",
+    )
+    parser.add_argument(
+        "--tenant-id",
+        metavar="ID",
+        dest="tenant_id",
+        help="会话租户标识，决定转账工具操作哪个租户的账户（默认读 AGENT_TENANT_ID）",
     )
     parser.add_argument(
         "--mcp-config",
@@ -633,6 +640,7 @@ async def _agent_session(
     allowlist: frozenset[str] | None,
     disabled_servers: frozenset[str],
     user_id: str,
+    tenant_id: str,
     mcp_config_path: str,
     approval_store: ApprovalStore,
 ) -> None:
@@ -663,6 +671,7 @@ async def _agent_session(
             disabled_servers=disabled_servers,
             approval_store=approval_store,
             user_id=user_id,
+            tenant_id=tenant_id,
             degrade_on_mcp_failure=include_local,
             on_notice=_notice,
             env_path=active_env_file(),
@@ -703,6 +712,7 @@ async def _list_tools(
     allowlist: frozenset[str] | None,
     disabled_servers: frozenset[str],
     user_id: str,
+    tenant_id: str,
     mcp_config_path: str,
 ) -> None:
     """连上工具链并打印挂载的工具清单。"""
@@ -725,6 +735,7 @@ async def _list_tools(
         allowlist=allowlist,
         disabled_servers=disabled_servers,
         user_id=user_id,
+        tenant_id=tenant_id,
         degrade_on_mcp_failure=include_local,
         on_notice=_notice,
         env_path=active_env_file(),
@@ -791,6 +802,7 @@ def main(argv: list[str] | None = None) -> None:
     allowlist = merge_allowlists(args.allow_permission, settings.agent_permissions)
     disabled_servers = parse_disabled_servers(settings.mcp_disabled_servers)
     user_id = args.user_id or settings.agent_user_id
+    tenant_id = args.tenant_id or settings.agent_tenant_id
 
     if args.list_tools:
         try:
@@ -803,6 +815,7 @@ def main(argv: list[str] | None = None) -> None:
                     allowlist=allowlist,
                     disabled_servers=disabled_servers,
                     user_id=user_id,
+                    tenant_id=tenant_id,
                     mcp_config_path=args.mcp_config,
                 )
             )
@@ -843,6 +856,7 @@ def main(argv: list[str] | None = None) -> None:
                 allowlist=allowlist,
                 disabled_servers=disabled_servers,
                 user_id=user_id,
+                tenant_id=tenant_id,
                 mcp_config_path=args.mcp_config,
                 approval_store=store,
             )

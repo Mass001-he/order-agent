@@ -130,6 +130,8 @@ def _patch_toolchain(
             include_shell=kwargs.get("include_shell", False),
             include_fs_tools=kwargs.get("include_fs_tools", False),
             allowlist=kwargs.get("allowlist"),
+            user_id=kwargs.get("user_id", "cust-1001"),
+            tenant_id=kwargs.get("tenant_id", "demo-tenant"),
             approval_store=kwargs.get("approval_store"),
         )
         yield chain
@@ -174,10 +176,11 @@ def test_default_mode_mounts_tools_and_calls_llm(
     main_module.main([])
 
     out = capsys.readouterr().out
-    assert "已挂载 2 个工具" in out
+    assert "已挂载 3 个工具" in out
     assert "助手> 推荐生椰拿铁大杯" in out
     assert captured[0]["include_local"] is True
     assert captured[0]["include_mcp"] is True
+    assert captured[0]["tenant_id"] == "tenant_a"
 
     request = created[0].requests[0]
     assert request["tools"]
@@ -231,6 +234,20 @@ def test_allow_permission_narrows_the_snapshot(
     assert "已授予权限：profile:read" in out
 
 
+def test_tenant_id_flag_overrides_agent_tenant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--tenant-id 覆盖 AGENT_TENANT_ID 并传给工具链。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    _patch_llm(monkeypatch)
+    captured = _patch_toolchain(monkeypatch)
+    monkeypatch.setattr("builtins.input", _make_input(["你好", "exit"]))
+
+    main_module.main(["--local-only", "--tenant-id", "tenant_b"])
+
+    assert captured[0]["tenant_id"] == "tenant_b"
+
+
 def test_list_tools_prints_mounted_tools(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -241,7 +258,7 @@ def test_list_tools_prints_mounted_tools(
     main_module.main(["--list-tools"])
 
     out = capsys.readouterr().out
-    assert "共挂载 2 个工具" in out
+    assert "共挂载 3 个工具" in out
     assert "local_get_user_location" in out
     assert "permission=profile:read" in out
 
@@ -317,7 +334,7 @@ def test_default_mode_does_not_mount_shell_or_fs_tools(
 
     assert captured[0]["include_shell"] is False
     assert captured[0]["include_fs_tools"] is False
-    assert "已挂载 2 个工具" in capsys.readouterr().out
+    assert "已挂载 3 个工具" in capsys.readouterr().out
 
 
 def test_enable_shell_flag_mounts_the_shell_tool(
@@ -330,7 +347,7 @@ def test_enable_shell_flag_mounts_the_shell_tool(
     main_module.main(["--local-only", "--enable-shell", "--list-tools"])
 
     out = capsys.readouterr().out
-    assert "共挂载 3 个工具" in out
+    assert "共挂载 4 个工具" in out
     assert "local_shell" in out
     assert "permission=shell:exec" in out
     assert "需审批" in out
@@ -347,7 +364,7 @@ def test_enable_fs_tools_flag_mounts_readonly_tools(
     main_module.main(["--local-only", "--enable-fs-tools", "--list-tools"])
 
     out = capsys.readouterr().out
-    assert "共挂载 5 个工具" in out
+    assert "共挂载 6 个工具" in out
     for name in ("local_fs_read", "local_fs_list", "local_fs_grep"):
         assert name in out
     assert "permission=fs:read" in out
@@ -469,7 +486,7 @@ def test_enable_shell_prompts_once_and_persists_consumed_records(
     assert all(row[2] == "cli:user" for row in rows)
     assert all(row[3] == "local_shell" for row in rows)
     assert all(row[4] == "cust-1001" for row in rows)
-    assert all(row[5] == "demo-tenant" for row in rows)
+    assert all(row[5] == "tenant_a" for row in rows)
 
 
 def test_tool_round_streams_intermediate_text_before_final_reply(

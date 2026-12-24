@@ -70,14 +70,15 @@ def make_discovered(*tool_names: str) -> list[DiscoveredServer]:
 
 
 def test_local_only_chain_mounts_local_tools() -> None:
-    """只挂本地工具时，工具链里是两个本地画像工具。"""
+    """只挂本地工具时，工具链里是两个本地画像工具 + 转账工具。"""
     chain = build_toolchain(include_local=True)
 
     assert set(chain.tool_names) == {
         "local_get_user_location",
         "local_get_drink_preference",
+        "local_transfer",
     }
-    assert chain.permissions == frozenset({"profile:read"})
+    assert chain.permissions == frozenset({"profile:read", "transfer:execute"})
     assert LOCAL_DEPENDENCY in chain.healthy_dependencies
 
 
@@ -93,7 +94,9 @@ def test_local_and_mcp_tools_are_merged() -> None:
     assert "mcd_query_meals" in names
     assert "mcd_create_order" in names
     # 权限按已挂载工具的声明汇总
-    assert chain.permissions == frozenset({"profile:read", "mcd:read", "mcd:order"})
+    assert chain.permissions == frozenset(
+        {"profile:read", "transfer:execute", "mcd:read", "mcd:order"}
+    )
 
 
 def test_mcp_only_chain_has_no_local_tools() -> None:
@@ -143,7 +146,7 @@ def test_allowlist_removes_tools_from_snapshot() -> None:
     assert "mcd_create_order" not in chain.tool_names
     assert "local_get_user_location" in chain.tool_names
     assert chain.permissions == frozenset({"profile:read", "mcd:read"})
-    assert chain.grants.denied_names == ("mcd_create_order",)
+    assert chain.grants.denied_names == ("mcd_create_order", "local_transfer")
 
 
 def test_context_carries_user_and_permissions() -> None:
@@ -252,4 +255,6 @@ def test_resolve_grants_without_allowlist_grants_everything() -> None:
     assert grants.permissions == frozenset()
     assert grants.denied == ()
 
-    assert chain.grants.permissions == frozenset({"profile:read", "mcd:read"})
+    assert chain.grants.permissions == frozenset(
+        {"profile:read", "transfer:execute", "mcd:read"}
+    )

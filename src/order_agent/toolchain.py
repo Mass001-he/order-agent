@@ -35,7 +35,7 @@ from .runtime.contracts import ExecutionContext
 from .runtime.executor import ToolRuntime
 from .runtime.registry import ToolDefinition, ToolRegistry, ToolSnapshot
 from .tools import build_fs_tools, build_shell_tools
-from .tools.local import LOCAL_DEPENDENCY, build_local_tools
+from .tools.local import build_local_tools
 
 logger = logging.getLogger(__name__)
 
@@ -253,7 +253,9 @@ def build_toolchain(
                 tool = replace(tool, policy=replace(tool.policy, denied=True))
             registry.register(tool)
             routes[tool.name] = tool.version
-            healthy.add(LOCAL_DEPENDENCY)
+            # 按工具声明的前置依赖标记健康（画像工具声明了 local-profile-store，
+            # 转账工具不依赖外部服务）
+            healthy.update(tool.policy.dependencies)
             candidates.append(tool)
 
     # 教学载体默认不挂：shell 与只读文件工具由显式开关控制

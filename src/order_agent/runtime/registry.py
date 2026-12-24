@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from .contracts import Handler, InputModel, ToolSchema
+from .contracts import BusinessPrecheck, Handler, InputModel, ToolSchema
 from .policy import ToolPolicy
 
 
@@ -37,6 +37,8 @@ class ToolDefinition:
         source: 工具来源，仅用于日志分类。
         server: 所属 MCP Server 名；本地工具为 None。
             运行时按 Server 整台禁用时，靠它把工具归到对应的 Server。
+        precheck: 业务预检查；非空时 runtime 必须在 RBAC 之后、审批之前
+            执行且验证通过，否则拒绝调用。None 表示该工具没有业务预检查。
     """
 
     name: str
@@ -48,6 +50,7 @@ class ToolDefinition:
     policy: ToolPolicy
     source: Literal["local", "mcp"] = "local"
     server: str | None = None
+    precheck: BusinessPrecheck | None = None
 
     def schema(self) -> ToolSchema:
         """生成给 LLM provider 使用的工具声明。

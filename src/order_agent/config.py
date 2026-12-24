@@ -144,6 +144,8 @@ class Settings(BaseModel):
     agent_permissions: str | None = None
     # 会话用户标识，决定本地画像工具查谁的画像
     agent_user_id: str = "cust-1001"
+    # 会话租户标识，决定转账工具操作哪个租户的 mock 账户（如 tenant_a / tenant_b）
+    agent_tenant_id: str = "tenant_a"
     # 同一 (工具, 参数) 在一次会话内最多执行几次；
     # 超过后模型再原样重调也不再执行，防止语义重试无限循环
     agent_call_retry_budget: int = 2

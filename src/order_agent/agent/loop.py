@@ -506,6 +506,17 @@ class AgentLoop:
                 tool.policy.needs_confirmation
                 and call.id not in context.confirmed_call_ids
             )
+            # 声明了业务预检查的工具：先跑只读预检（闸门 1-5 + 预检查），
+            # 参数非法、缺权限或业务规则不通过时直接回错，不触发审批/确认交互。
+            # 真正执行时 invoke 会完整重跑，预检通过不代表一定执行。
+            if (need_approval or need_confirmation) and tool.precheck is not None:
+                rejection = await self._runtime.preflight(snapshot, call, context)
+                if rejection is not None:
+                    if rejection.is_error and not self._is_aborted(rejection):
+                        self._call_failures[fingerprint] = (
+                            self._call_failures.get(fingerprint, 0) + 1
+                        )
+                    return rejection
             if need_approval or need_confirmation:
                 try:
                     granted = self._grant(call, tool, need_approval, need_confirmation)

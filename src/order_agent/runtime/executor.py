@@ -1,4 +1,4 @@
-"""工具执行运行时：八道闸门 + 有限重试。
+"""工具执行运行时：八道闸门 + 业务预检查 + 有限重试。
 
 一次工具调用必须依次通过八道闸门，任何一道不过就短路返回错误结果：
 
@@ -6,10 +6,15 @@
 2. TOOL_DENIED           工具被策略显式拉黑
 3. TOOL_DISABLED         工具已被关掉（读实时开关，防 TOCTOU）
 4. INVALID_ARGUMENT      入参不满足契约
-5. PERMISSION_DENIED     缺少所需权限
+5. PERMISSION_DENIED     缺少所需权限（RBAC）
+   ── 业务预检查（仅当工具声明 precheck 时执行，必须返回 None 才通过）──
 6. APPROVAL_REQUIRED     缺少一次性人工审批凭证
 7. CONFIRMATION_REQUIRED 缺少用户当场确认记录
 8. DEPENDENCY_UNAVAILABLE 前置依赖不健康
+
+业务预检查放在 RBAC 之后、审批/确认之前：既避免越权探测业务状态，
+也避免对必然失败的调用发起人工审批或消费一次性凭证；预检查失败
+（含抛异常、返回非 None）一律 fail-closed，handler 不会执行。
 
 通过闸门后进入执行阶段：只有「同参可重试」的错误才重试，
 且要求工具幂等（policy.idempotent）；非幂等的写操作永远只执行一次。
@@ -82,6 +87,14 @@ def make_aborted_result(call: ToolCall, reason: str) -> ToolResultMessage:
 
 
 @dataclass(frozen=True)
+class _ValidatedCall:
+    """通过闸门 1-5 与业务预检查后的调用。"""
+
+    tool: ToolDefinition
+    params: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
 class _Prepared:
     """通过全部闸门后的待执行调用。"""
 
@@ -146,6 +159,37 @@ class ToolRuntime:
         else:
             self._healthy_dependencies.discard(dependency)
 
+    async def preflight(
+        self,
+        snapshot: ToolSnapshot,
+        call: ToolCall,
+        context: ExecutionContext,
+    ) -> ToolResultMessage | None:
+        """只读预检：只跑闸门 1-5 与业务预检查。
+
+        供 AgentLoop 在请求人工审批/用户确认前调用：参数非法、缺权限或
+        业务预检查失败时直接返回错误结果，不触发审批交互。
+        不检查审批/确认/依赖，不消费凭证，不执行 handler；
+        真正执行前 ``invoke`` 会完整重跑所有闸门与预检查（防 TOCTOU）。
+
+        Args:
+            snapshot: 本次执行可见的工具快照。
+            call: 模型发出的工具调用。
+            context: 执行上下文。
+
+        Returns:
+            预检通过返回 None；否则返回错误结果。
+        """
+        signal = context.signal
+        if signal is not None and signal.aborted:
+            return self._aborted(call, snapshot.tools.get(call.name), signal)
+        outcome = await self._check_access(snapshot, call, context)
+        if isinstance(outcome, ToolResultMessage):
+            return outcome
+        if signal is not None and signal.aborted:
+            return self._aborted(call, outcome.tool, signal)
+        return None
+
     async def invoke(
         self,
         snapshot: ToolSnapshot,
@@ -166,7 +210,7 @@ class ToolRuntime:
         signal = context.signal
         if signal is not None and signal.aborted:
             return self._aborted(call, snapshot.tools.get(call.name), signal)
-        prepared = self._prepare(snapshot, call, context)
+        prepared = await self._prepare(snapshot, call, context)
         if isinstance(prepared, ToolResultMessage):
             return prepared
         # 中止发生在闸门判定与凭证消费之间：在消费前短路，
@@ -239,17 +283,13 @@ class ToolRuntime:
 
         return None
 
-    def _prepare(
+    async def _check_access(
         self,
         snapshot: ToolSnapshot,
         call: ToolCall,
         context: ExecutionContext,
-    ) -> ToolDefinition | ToolResultMessage:
-        """八道闸门：全部是判定 + return，无副作用。
-
-        Returns:
-            全部通过时返回工具定义；被拦截时返回错误结果。
-        """
+    ) -> _ValidatedCall | ToolResultMessage:
+        """闸门 1-5 + 业务预检查：判定阶段，不产生业务副作用。"""
         # 闸门 1：工具是否在本次快照里
         if call.name not in snapshot.tools:
             return self._error(
@@ -292,7 +332,7 @@ class ToolRuntime:
                 retry_scope="new_args",
             )
 
-        # 闸门 5：是否具备所需权限
+        # 闸门 5：是否具备所需权限（RBAC）
         if policy.permission not in context.permissions:
             return self._error(
                 call,
@@ -300,6 +340,88 @@ class ToolRuntime:
                 "PERMISSION_DENIED",
                 f"缺少权限: {policy.permission}",
             )
+
+        params = validated.model_dump()
+
+        # 业务预检查：必须在 RBAC 之后、审批/确认之前执行。
+        rejection = await self._run_precheck(call, tool, params, context)
+        if rejection is not None:
+            return rejection
+
+        return _ValidatedCall(tool=tool, params=params)
+
+    async def _run_precheck(
+        self,
+        call: ToolCall,
+        tool: ToolDefinition,
+        params: Mapping[str, Any],
+        context: ExecutionContext,
+    ) -> ToolResultMessage | None:
+        """执行业务预检查；未声明、通过返回 None，失败一律 fail-closed。"""
+        precheck = tool.precheck
+        if precheck is None:
+            return None
+        try:
+            outcome = await precheck(params, context)
+        except ToolBusinessError as exc:
+            logger.warning(
+                "tool_precheck_rejected tool=%s call_id=%s code=%s scope=%s",
+                tool.name,
+                call.id,
+                exc.code,
+                exc.retry_scope,
+            )
+            return self._error(
+                call,
+                tool,
+                exc.code,
+                exc.message,
+                retry_scope=exc.retry_scope,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "tool_precheck_failed tool=%s call_id=%s",
+                tool.name,
+                call.id,
+            )
+            return self._error(
+                call,
+                tool,
+                "PRECHECK_FAILED",
+                f"工具业务预检查异常: {tool.name}",
+            )
+        if outcome is not None:
+            logger.warning(
+                "tool_precheck_invalid_result tool=%s call_id=%s",
+                tool.name,
+                call.id,
+            )
+            return self._error(
+                call,
+                tool,
+                "PRECHECK_FAILED",
+                f"工具业务预检查未返回 None: {tool.name}",
+            )
+        return None
+
+    async def _prepare(
+        self,
+        snapshot: ToolSnapshot,
+        call: ToolCall,
+        context: ExecutionContext,
+    ) -> _Prepared | ToolResultMessage:
+        """八道闸门 + 业务预检查：判定 + return，无业务副作用。
+
+        Returns:
+            全部通过时返回待执行调用；被拦截时返回错误结果。
+        """
+        outcome = await self._check_access(snapshot, call, context)
+        if isinstance(outcome, ToolResultMessage):
+            return outcome
+        tool = outcome.tool
+        policy = tool.policy
 
         # 闸门 6/7：内存凭证模式（未配置审批存储时）。
         # 配置了审批存储时，凭证在执行前一刻由 _consume_credentials 原子消费。
@@ -336,7 +458,7 @@ class ToolRuntime:
                 retry_scope="after_recovery",
             )
 
-        return _Prepared(tool=tool, params=validated.model_dump())
+        return _Prepared(tool=tool, params=outcome.params)
 
     async def _execute(
         self,
