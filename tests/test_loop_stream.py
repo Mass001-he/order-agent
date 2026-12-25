@@ -5,7 +5,8 @@
 2. 工具轮：中间文本先流出、工具执行、次轮文本再流出，历史与 to_assistant_message 同构；
 3. 流到一半中止：保留已收部分文本并写入历史；
 4. 首块前中止 / 首块前 LLMError：撤回孤儿 user 消息；
-5. 流中断（stop_reason="error" 终态）：部分文本落历史，本轮正常结束；
+5. 流中断（stop_reason="error" 终态）：部分文本落历史，本轮以 error 结束；
+   非正常终态（error/length）不执行残留的 tool_calls；
 6. max_rounds 耗尽：每轮都有增量与收行。
 """
 
@@ -354,7 +355,7 @@ def test_llm_error_before_first_delta_raises_and_rolls_back() -> None:
 
 
 def test_stream_error_terminal_keeps_partial_text_in_history() -> None:
-    """流中断（error 终态）：本轮正常结束，历史保留部分文本（与非流式一致）。"""
+    """流中断（error 终态）：本轮以 stop_reason="error" 结束，历史保留部分文本。"""
     llm = StreamLLM(
         [
             [
@@ -374,7 +375,7 @@ def test_stream_error_terminal_keeps_partial_text_in_history() -> None:
 
     result = asyncio.run(agent.run("你好", on_text=texts.append))
 
-    assert result.stop_reason == "stop"
+    assert result.stop_reason == "error"
     assert result.text == "部分"
     assert texts == ["部分"]
     assert [m.get("role") for m in agent.messages] == [
@@ -383,6 +384,47 @@ def test_stream_error_terminal_keeps_partial_text_in_history() -> None:
         "assistant",
     ]
     assert agent.messages[-1]["content"] == "部分"
+
+
+@pytest.mark.parametrize("stop_reason", ["length", "error"])
+def test_abnormal_terminal_discards_tool_calls_without_executing(
+    stop_reason: str,
+) -> None:
+    """非正常终态（截断/断流）：不执行残留的 tool_calls，历史只留文本并报对应 stop_reason。"""
+    llm = StreamLLM(
+        [
+            [
+                ChatDelta(content="说到一半"),
+                ChatStreamEnd(
+                    ChatResponse(
+                        content="说到一半",
+                        stop_reason=stop_reason,
+                        tool_calls=(
+                            ToolCallRequest(
+                                id="call-cut",
+                                name="local_get_user_location",
+                                arguments="{}",
+                            ),
+                        ),
+                    )
+                ),
+            ]
+        ]
+    )
+    agent = _agent(llm, max_rounds=3)
+
+    result = asyncio.run(agent.run("查一下"))
+
+    assert result.stop_reason == stop_reason
+    assert result.text == "说到一半"
+    # 没有进入分发与下一轮：只请求了模型一次
+    assert len(llm.requests) == 1
+    assert [m.get("role") for m in agent.messages] == [
+        "system",
+        "user",
+        "assistant",
+    ]
+    assert agent.messages[-1] == {"role": "assistant", "content": "说到一半"}
 
 
 def test_max_rounds_streams_each_round_and_reports_max_rounds() -> None:

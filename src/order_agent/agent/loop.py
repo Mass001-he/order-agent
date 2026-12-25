@@ -22,6 +22,14 @@
 终态 ``response`` 仍是完整 ChatResponse，工具调用从中解析。
 工具轮之前的中间轮若先吐文本再调工具，这些文本也会实时展示并写入历史。
 
+完成契约：一次 LLM 响应是否结束本轮，由响应自身的 stop_reason 与
+tool_calls 共同决定：
+- stop / tool_use：正常终态，写回 assistant 消息；无工具调用即完成，
+  有工具调用则进入分发与写回，继续下一轮；
+- length / error：非正常终态（被截断或上游异常），不执行其中可能不完整的
+  tool_calls，只把已产出的文本写回历史，并以对应 stop_reason 结束本轮；
+- aborted：按主动中止收束。
+
 主动中止：每轮 run() 创建一个 AbortController，把只读 AbortSignal 放进
 ExecutionContext.signal 并传给 LLM 调用，外部可调用 abort()（线程安全：
 UI 取消按钮 / Ctrl+C 信号处理器）触发。中止后：
@@ -40,7 +48,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -69,9 +77,15 @@ Confirmer = Callable[[ToolCall, ToolDefinition], bool]
 
 # 一轮对话的结束原因（对齐 pi 的 stopReason 命名）：
 # - stop：正常得到模型最终回复（或模型没有回复文本的完成态）；
+# - length：模型输出达到 max_tokens 被截断（非正常完成）；
+# - error：上游异常结束（如 content_filter / 流中断，非正常完成）；
 # - aborted：外部 abort() 中止，可能带部分结果；
 # - max_rounds：耗尽最大轮次仍未得到最终回复。
-TurnStopReason = Literal["stop", "aborted", "max_rounds"]
+TurnStopReason = Literal["stop", "length", "error", "aborted", "max_rounds"]
+
+# LLM 正常终态：stop（正常结束）与 tool_use（要求调用工具）；
+# 其余非 aborted 终态（length / error）由完成契约按非正常结束处理。
+_NORMAL_LLM_STOP_REASONS = frozenset({"stop", "tool_use"})
 
 
 @dataclass(frozen=True)
@@ -79,14 +93,32 @@ class TurnResult:
     """一轮 run() 的结果。
 
     Attributes:
-        text: 模型最终文本；中止时尽可能保留已产生的部分文本，无则空串。
-        stop_reason: 本轮结束原因（stop / aborted / max_rounds）。
+        text: 模型最终文本；中止/非正常结束时尽可能保留已产生的部分文本，无则空串。
+        stop_reason: 本轮结束原因（stop / length / error / aborted / max_rounds）。
         abort_reason: 中止原因（如 ``"ctrl+c"`` / ``"user"``）；未中止时为 None。
     """
 
     text: str
     stop_reason: TurnStopReason = "stop"
     abort_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class _RoundContext:
+    """一轮推理前组装好的上下文：最新快照、工具声明与执行上下文。"""
+
+    snapshot: ToolSnapshot
+    tools: list[dict[str, Any]]
+    context: ExecutionContext
+
+
+@dataclass(frozen=True)
+class _ToolBatch:
+    """正常终态的模型响应中解析出的工具调用批次。"""
+
+    calls: tuple[ToolCall, ...]
+    invalid: tuple[dict[str, Any], ...]
+
 
 # 助手的基础设定：角色、目标与行为准则
 BASE_SYSTEM_PROMPT = """你是「一点就好」的智能点单助手，服务于瑞幸与麦当劳的门店点单场景。
@@ -234,6 +266,13 @@ class AgentLoop:
     ) -> TurnResult:
         """跑一轮带工具的对话，返回本轮结果。
 
+        循环体按五个阶段组织：
+        1. 组装当前 Context（最新快照 + 工具声明 + 带中止信号的执行上下文）；
+        2. 调用模型（流式，增量经 on_text 回调）；
+        3. 分发 Tool Call（含审批/确认/预检/重试预算）；
+        4. 写回 Tool Result（保持 tool_call 与回执一一配对）；
+        5. 停止控制（最大轮数、重复动作预算、取消信号、完成契约）。
+
         多轮对话时，历史消息保留在循环内部，下一轮自动带上；
         需要清空时调用 :meth:`reset`。通过 :meth:`abort` 可以主动中止本轮，
         本轮以 stop_reason="aborted" 结束（不是异常故障），已产生的部分结果保留。
@@ -246,22 +285,14 @@ class AgentLoop:
                 供调用方收行（如打印换行）；为 None 时不回调。
 
         Returns:
-            TurnResult：text 为模型最终文本（中止时尽可能保留部分文本），
-            stop_reason 为 ``"stop"`` / ``"aborted"`` / ``"max_rounds"``。
+            TurnResult：text 为模型最终文本（中止/非正常结束时尽可能保留部分文本），
+            stop_reason 为 ``"stop"`` / ``"length"`` / ``"error"`` / ``"aborted"``
+            / ``"max_rounds"``。
 
         Raises:
             LLMError: 模型调用失败（且不是本轮中止导致的），本轮 user 消息已撤回。
         """
-        if not self._messages:
-            self._messages.append(
-                {
-                    "role": "system",
-                    "content": BASE_SYSTEM_PROMPT + "\n" + SCENARIO_HINT,
-                }
-            )
-        user_message: Message = {"role": "user", "content": user_prompt}
-        self._messages.append(user_message)
-        messages = self._messages
+        user_message = self._open_turn(user_prompt)
 
         # 一次用户输入 = 一个轮次：轮次级配额清零（会话级保留）
         if self._quota is not None:
@@ -269,62 +300,39 @@ class AgentLoop:
 
         controller = AbortController(reason="user")
         signal = controller.signal
-        context = replace(self._context, signal=signal)
         self._active_controller = controller
         try:
             for _round_no in range(1, self._max_rounds + 1):
-                # 每轮都取最新快照：运行中被禁用的工具要能从模型可见范围里消失
-                snapshot = self._current_snapshot()
-                selected_tools = snapshot.provider_tools()
+                # 阶段 1：组装当前 Context
+                round_ctx = self._assemble_round(signal)
 
-                # 传副本给模型：历史列表会在本轮持续追加，
-                # 直接传引用会让「本次请求的内容」随后被改写
-                # 流式调用：增量文本经 on_text 实时回调，每轮结束经 on_round_end 收行
-                response = await self._complete_stream(
-                    messages,
-                    selected_tools,
+                # 阶段 2：调用模型
+                response = await self._call_model(
+                    round_ctx,
                     signal,
                     on_text=on_text,
                     on_round_end=on_round_end,
                 )
-                # 中止优先：竞速中响应先完成但信号同时已触发时，
-                # 仍按中止收束本轮，不继续跑工具
-                if signal.aborted or response.stop_reason == "aborted":
-                    return self._aborted_at_llm(
-                        user_message, response.content or "", signal
-                    )
-                messages.append(to_assistant_message(response))
 
-                calls, invalid = parse_tool_calls(response.tool_calls)
-                if not calls and not invalid:
-                    return TurnResult(
-                        text=response.content or "模型没有返回文本回复。"
-                    )
+                # 阶段 5（LLM 响应侧）：中止优先；否则按完成契约判断结束还是继续
+                decision = self._decide_after_llm(response, signal, user_message)
+                if isinstance(decision, TurnResult):
+                    return decision
 
-                # 参数非法的调用也要回一条 tool 消息，否则下一轮会因缺少回执被拒绝
-                messages.extend(invalid)
+                # 阶段 3：分发 Tool Call
+                results = await self._dispatch_tool_calls(
+                    decision.calls, round_ctx.context
+                )
 
-                for call in calls:
-                    if signal.aborted:
-                        # 中止后不再启动新工具，但必须补 ABORTED 回执：
-                        # 否则 assistant tool_calls 缺回执，下一轮会被上游拒绝
-                        messages.append(
-                            to_provider_tool_message(
-                                make_aborted_result(call, signal.reason or "user")
-                            )
-                        )
-                        continue
-                    result = await self._invoke(call, context)
-                    messages.append(to_provider_tool_message(result))
+                # 阶段 4：写回 Tool Result
+                self._write_tool_results(decision.invalid, results)
 
-                # 工具阶段被中止（或中止在最后一个工具完成后才到）：
-                # 此时所有 tool_call 都已有回执，历史成对，可安全中断本轮
+                # 阶段 5（工具阶段后）：中止已落成对回执，安全结束本轮
                 if signal.aborted:
-                    return TurnResult(
-                        text="",
-                        stop_reason="aborted",
-                        abort_reason=signal.reason or "user",
-                    )
+                    return self._aborted_after_tools(signal)
+
+            # 阶段 5（最大轮数）：耗尽轮次仍未得到最终回复
+            return TurnResult(text="", stop_reason="max_rounds")
         except LLMError:
             if signal.aborted:
                 # 中止导致在飞 LLM 调用失败（连接被断等）：按中止收束，
@@ -337,7 +345,146 @@ class AgentLoop:
         finally:
             self._active_controller = None
 
-        return TurnResult(text="", stop_reason="max_rounds")
+    def _open_turn(self, user_prompt: str) -> Message:
+        """准备新一轮对话的消息历史：首次注入 system 消息并追加 user 消息。
+
+        Args:
+            user_prompt: 用户输入。
+
+        Returns:
+            本轮追加的 user 消息对象（失败/中止时可据此撤回）。
+        """
+        if not self._messages:
+            self._messages.append(
+                {
+                    "role": "system",
+                    "content": BASE_SYSTEM_PROMPT + "\n" + SCENARIO_HINT,
+                }
+            )
+        user_message: Message = {"role": "user", "content": user_prompt}
+        self._messages.append(user_message)
+        return user_message
+
+    def _assemble_round(self, signal: AbortSignal) -> _RoundContext:
+        """阶段 1：组装本轮推理的上下文。
+
+        每轮都取最新快照：运行中被禁用的工具要能从模型可见范围里消失；
+        执行上下文在此基础上注入本轮中止信号。
+
+        Args:
+            signal: 本轮中止信号。
+
+        Returns:
+            包含最新快照、工具声明与执行上下文的上下文对象。
+        """
+        snapshot = self._current_snapshot()
+        return _RoundContext(
+            snapshot=snapshot,
+            tools=snapshot.provider_tools(),
+            context=replace(self._context, signal=signal),
+        )
+
+    def _decide_after_llm(
+        self,
+        response: ChatResponse,
+        signal: AbortSignal,
+        user_message: Message,
+    ) -> TurnResult | _ToolBatch:
+        """阶段 5（完成契约）：按 LLM 的 stop_reason 决定结束方式或继续。
+
+        - 中止优先：信号触发或响应 stop_reason="aborted"，收束 partial 文本；
+        - 非正常终态（length / error）：不执行其中可能不完整的 tool_calls，
+          只把已产出的文本写回 assistant 消息，并以对应 stop_reason 结束本轮；
+        - 正常终态（stop / tool_use）：写回完整 assistant 消息；无工具调用
+          即正常完成（stop），有工具调用则返回批次交给分发阶段继续下一轮。
+
+        Args:
+            response: 本轮模型的终态响应。
+            signal: 本轮中止信号。
+            user_message: 本轮 user 消息（中止且无部分文本时撤回用）。
+
+        Returns:
+            已结束本轮的 TurnResult，或继续执行工具调用的 _ToolBatch。
+        """
+        # 中止优先：竞速中响应先完成但信号同时已触发时，
+        # 仍按中止收束本轮，不继续跑工具
+        if signal.aborted or response.stop_reason == "aborted":
+            return self._aborted_at_llm(
+                user_message, response.content or "", signal
+            )
+
+        if response.stop_reason not in _NORMAL_LLM_STOP_REASONS:
+            # 非正常终态：tool_calls 可能被截断或来自断流，不执行也不留在历史里
+            self._messages.append(
+                to_assistant_message(replace(response, tool_calls=()))
+            )
+            return TurnResult(
+                text=response.content or "",
+                stop_reason=response.stop_reason,
+            )
+
+        self._messages.append(to_assistant_message(response))
+
+        calls, invalid = parse_tool_calls(response.tool_calls)
+        if not calls and not invalid:
+            return TurnResult(
+                text=response.content or "模型没有返回文本回复。"
+            )
+        return _ToolBatch(calls=tuple(calls), invalid=tuple(invalid))
+
+    async def _dispatch_tool_calls(
+        self,
+        calls: Sequence[ToolCall],
+        context: ExecutionContext,
+    ) -> list[ToolResultMessage]:
+        """阶段 3：分发一批工具调用，返回对应的工具结果。
+
+        每笔调用先检查中止信号：已中止后不再启动新调用，直接补 ABORTED 回执，
+        保证 assistant 的 tool_calls 与 tool 消息始终成对。
+
+        Args:
+            calls: 解析成功的工具调用批次。
+            context: 带本轮中止信号的执行上下文。
+
+        Returns:
+            与 calls 一一对应的工具结果列表。
+        """
+        results: list[ToolResultMessage] = []
+        signal = context.signal
+        for call in calls:
+            if signal is not None and signal.aborted:
+                # 中止后不再启动新工具，但必须补 ABORTED 回执：
+                # 否则 assistant tool_calls 缺回执，下一轮会被上游拒绝
+                results.append(
+                    make_aborted_result(call, signal.reason or "user")
+                )
+                continue
+            results.append(await self._invoke(call, context))
+        return results
+
+    def _write_tool_results(
+        self,
+        invalid: Sequence[dict[str, Any]],
+        results: Sequence[ToolResultMessage],
+    ) -> None:
+        """阶段 4：把工具结果写回历史，保持 tool_call 与回执成对。
+
+        Args:
+            invalid: 参数非法调用的回执消息（已是 provider 的 tool 消息形状）。
+            results: 每次工具调用的执行结果。
+        """
+        # 参数非法的调用也要回一条 tool 消息，否则下一轮会因缺少回执被拒绝
+        self._messages.extend(invalid)
+        for result in results:
+            self._messages.append(to_provider_tool_message(result))
+
+    def _aborted_after_tools(self, signal: AbortSignal) -> TurnResult:
+        """阶段 5（工具阶段被中止）：所有 tool_call 已有回执，历史成对。"""
+        return TurnResult(
+            text="",
+            stop_reason="aborted",
+            abort_reason=signal.reason or "user",
+        )
 
     def _aborted_at_llm(
         self,
@@ -367,24 +514,22 @@ class AgentLoop:
             abort_reason=signal.reason or "user",
         )
 
-    async def _complete_stream(
+    async def _call_model(
         self,
-        messages: list[Message],
-        selected_tools: list[dict[str, Any]],
+        round_ctx: _RoundContext,
         signal: AbortSignal,
         *,
         on_text: Callable[[str], None] | None,
         on_round_end: Callable[[], None] | None,
     ) -> ChatResponse:
-        """流式调用 LLM，并把增量文本实时回调给调用方。
+        """阶段 2：流式调用 LLM，并把增量文本实时回调给调用方。
 
         与工具执行同一套语义：LLM 调用以独立任务运行，与中止信号竞速；
         中止先到时取消在飞请求（宽限期内等它收尾），返回 stop_reason="aborted"
-        的响应（content 为已收到的部分文本），由 run() 决定部分结果如何收束。
+        的响应（content 为已收到的部分文本），由完成契约决定如何收束。
 
         Args:
-            messages: 当前消息历史（传副本给模型）。
-            selected_tools: 最新工具快照转换出的 tools 参数。
+            round_ctx: 本轮组装好的上下文（提供工具声明）。
             signal: 本轮中止信号。
             on_text: 每收到一段增量文本回调一次；为 None 时仅内部累积。
             on_round_end: 本轮 LLM 调用结束（正常/中止/异常）时回调一次，
@@ -400,8 +545,8 @@ class AgentLoop:
         async def consume() -> ChatResponse:
             nonlocal final
             async for event in self._llm.astream(
-                messages=list(messages),
-                tools=selected_tools,
+                messages=list(self._messages),
+                tools=round_ctx.tools,
                 tool_choice="auto",
                 signal=signal,
             ):
@@ -636,7 +781,7 @@ class AgentLoop:
                 retry_scope="after_recovery",
             ),
         )
-    
+
     def _denied(self, call: ToolCall, need_approval: bool) -> ToolResultMessage:
         """构造"未获放行"的工具结果，让模型知道自己该改口。"""
         if need_approval:
