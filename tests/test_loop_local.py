@@ -10,11 +10,14 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from order_agent.agent.loop import (
-    BASE_SYSTEM_PROMPT,
-    SCENARIO_HINT,
+from order_agent.agent import (
+    DEFAULT_SYSTEM_PROMPT,
     AgentLoop,
+    AgentLoopOptions,
+    LoopGuard,
+    MaxRoundsGuard,
 )
+from order_agent.agent.prompts import BASE_SYSTEM_PROMPT, SCENARIO_HINT
 from order_agent.agent.tool_call_adapter import (
     parse_tool_calls,
     to_provider_tool_message,
@@ -258,7 +261,14 @@ def _run(agent: AgentLoop, prompt: str) -> str:
 def test_run_returns_plain_text() -> None:
     """LLM 直接返回纯文本时，run() 原样返回该文本。"""
     llm = FakeLLM([_text_response("您好，想喝点什么？")])
-    agent = AgentLoop(llm, _local_snapshot(), _local_runtime(), _context())
+    # 内核不内置 system prompt：断言 system 消息的用例需显式传入
+    agent = AgentLoop(
+        llm,
+        _local_snapshot(),
+        _local_runtime(),
+        _context(),
+        options=AgentLoopOptions(system_prompt=DEFAULT_SYSTEM_PROMPT),
+    )
 
     answer = _run(agent, "你好")
 
@@ -365,25 +375,34 @@ def test_to_provider_tool_message() -> None:
     }
 
 
-def test_max_rounds_returns_stop_reason() -> None:
-    """模型一直要调工具时，超过 max_rounds 以 stop_reason="max_rounds" 结束。"""
+def test_max_rounds_reports_max_turns_exceeded() -> None:
+    """模型一直要调工具时，LoopGuard 的轮次护栏在最后一轮叫停（stopped / MAX_TURNS_EXCEEDED）。"""
     responses = [
         _tool_response(f"call-{i}", "local_get_user_location", "{}")
         for i in range(3)
     ]
     llm = FakeLLM(responses)
+    # 轮次上限从 loop 内核上移到护栏层：组装 LoopGuard 并通过钩子注入
+    guard = LoopGuard([MaxRoundsGuard(3)])
     agent = AgentLoop(
         llm,
         _local_snapshot(),
         _local_runtime(),
         _context(),
-        max_rounds=3,
+        options=AgentLoopOptions(
+            finish_turn=guard.after_turn,
+            finalize=guard.finalize,
+        ),
     )
 
     result = asyncio.run(agent.run("一直调"))
 
-    assert result.stop_reason == "max_rounds"
+    assert result.status == "stopped"
+    assert result.code == "MAX_TURNS_EXCEEDED"
+    assert result.completed is False
+    assert result.artifact is None
     assert result.text == ""
+    assert result.message == "任务未完成，已达到 3 轮上限"
 
 
 def test_agent_requires_model_name() -> None:
@@ -398,7 +417,13 @@ def test_agent_requires_model_name() -> None:
 def test_multi_turn_keeps_history() -> None:
     """第二轮的请求会带上第一轮的历史消息。"""
     llm = FakeLLM([_text_response("第一轮"), _text_response("第二轮")])
-    agent = AgentLoop(llm, _local_snapshot(), _local_runtime(), _context())
+    agent = AgentLoop(
+        llm,
+        _local_snapshot(),
+        _local_runtime(),
+        _context(),
+        options=AgentLoopOptions(system_prompt=DEFAULT_SYSTEM_PROMPT),
+    )
 
     _run(agent, "第一问")
     _run(agent, "第二问")
@@ -417,7 +442,13 @@ def test_multi_turn_keeps_history() -> None:
 def test_reset_clears_history() -> None:
     """reset() 之后重新从 system 消息开始。"""
     llm = FakeLLM([_text_response("第一轮"), _text_response("第二轮")])
-    agent = AgentLoop(llm, _local_snapshot(), _local_runtime(), _context())
+    agent = AgentLoop(
+        llm,
+        _local_snapshot(),
+        _local_runtime(),
+        _context(),
+        options=AgentLoopOptions(system_prompt=DEFAULT_SYSTEM_PROMPT),
+    )
 
     _run(agent, "第一问")
     agent.reset()
@@ -472,7 +503,7 @@ def test_high_risk_tool_executes_after_approval() -> None:
         _high_risk_snapshot(),
         _local_runtime(),
         _context(),
-        approver=approver,
+        options=AgentLoopOptions(approver=approver),
     )
 
     answer = _run(agent, "执行高风险操作")
@@ -499,7 +530,7 @@ def test_high_risk_tool_denied_when_approver_refuses() -> None:
         _high_risk_snapshot(),
         _local_runtime(),
         _context(),
-        approver=lambda call, tool: False,
+        options=AgentLoopOptions(approver=lambda call, tool: False),
     )
 
     _run(agent, "执行高风险操作")
@@ -555,7 +586,7 @@ def test_irreversible_tool_executes_after_confirmation() -> None:
         _irreversible_snapshot(),
         _local_runtime(),
         _context(),
-        confirmer=confirmer,
+        options=AgentLoopOptions(confirmer=confirmer),
     )
 
     answer = _run(agent, "执行不可逆操作")
@@ -582,7 +613,7 @@ def test_irreversible_tool_denied_when_confirmer_refuses() -> None:
         _irreversible_snapshot(),
         _local_runtime(),
         _context(),
-        confirmer=lambda call, tool: False,
+        options=AgentLoopOptions(confirmer=lambda call, tool: False),
     )
 
     _run(agent, "执行不可逆操作")
@@ -600,7 +631,13 @@ def test_irreversible_tool_denied_when_confirmer_refuses() -> None:
 def test_llm_failure_rolls_back_the_user_message() -> None:
     """LLM 调用失败时撤掉本轮 user 消息，不留孤儿。"""
     llm = FakeLLM([LLMError("连接被拒绝")])
-    agent = AgentLoop(llm, _local_snapshot(), _local_runtime(), _context())
+    agent = AgentLoop(
+        llm,
+        _local_snapshot(),
+        _local_runtime(),
+        _context(),
+        options=AgentLoopOptions(system_prompt=DEFAULT_SYSTEM_PROMPT),
+    )
 
     with pytest.raises(LLMError):
         _run(agent, "你好")
@@ -616,7 +653,13 @@ def test_next_turn_does_not_carry_the_orphan_message() -> None:
             _text_response("第二个问题已回答"),
         ]
     )
-    agent = AgentLoop(llm, _local_snapshot(), _local_runtime(), _context())
+    agent = AgentLoop(
+        llm,
+        _local_snapshot(),
+        _local_runtime(),
+        _context(),
+        options=AgentLoopOptions(system_prompt=DEFAULT_SYSTEM_PROMPT),
+    )
 
     with pytest.raises(LLMError):
         _run(agent, "第一个问题")
@@ -647,7 +690,7 @@ def test_same_call_retry_budget_is_capped() -> None:
         _failing_snapshot(handler),
         _local_runtime(),
         _context(),
-        call_retry_budget=2,
+        options=AgentLoopOptions(call_retry_budget=2),
     )
 
     answer = _run(agent, "一直调")
@@ -681,7 +724,7 @@ def test_different_arguments_get_a_separate_budget() -> None:
         _failing_snapshot(handler),
         _local_runtime(),
         _context(),
-        call_retry_budget=1,
+        options=AgentLoopOptions(call_retry_budget=1),
     )
 
     _run(agent, "试两个参数")
@@ -707,7 +750,7 @@ def test_reset_clears_the_fingerprint_budget() -> None:
         _failing_snapshot(handler),
         _local_runtime(),
         _context(),
-        call_retry_budget=2,
+        options=AgentLoopOptions(call_retry_budget=2),
     )
 
     _run(agent, "一直调")
@@ -730,7 +773,7 @@ def test_reset_clears_the_quota_ledger() -> None:
         _local_snapshot(),
         _local_runtime(),
         _context(),
-        quota=quota,
+        options=AgentLoopOptions(quota=quota),
     )
 
     agent.reset()
@@ -749,7 +792,7 @@ def test_run_opens_a_new_turn_budget() -> None:
         _local_snapshot(),
         _local_runtime(),
         _context(),
-        quota=quota,
+        options=AgentLoopOptions(quota=quota),
     )
 
     _run(agent, "你好")

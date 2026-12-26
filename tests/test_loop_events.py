@@ -25,18 +25,20 @@ from order_agent.agent import (
     AgentEnd,
     AgentEvent,
     AgentLoop,
+    AgentLoopOptions,
     AgentStart,
+    DEFAULT_SYSTEM_PROMPT,
     ApprovalRequested,
     ApprovalResolved,
     MessageDiscarded,
     MessageEnd,
     MessageStart,
     MessageUpdate,
+    RunOutcome,
     ToolCallInvalid,
     ToolExecutionEnd,
     ToolExecutionStart,
     TurnEnd,
-    TurnResult,
     TurnStart,
 )
 from order_agent.approvals import ApprovalPending
@@ -188,12 +190,13 @@ def _context() -> ExecutionContext:
 
 def _agent(llm: Any, **kwargs: Any) -> AgentLoop:
     """装配一个挂本地工具的 AgentLoop。"""
+    kwargs.setdefault("system_prompt", DEFAULT_SYSTEM_PROMPT)
     return AgentLoop(
         llm,
         _local_snapshot(),
         _local_runtime(),
         _context(),
-        **kwargs,
+        options=AgentLoopOptions(**kwargs),
     )
 
 
@@ -235,8 +238,11 @@ def _approval_agent(
         snapshot,
         runtime,
         context,
-        approver=approver,
-        confirmer=confirmer,
+        options=AgentLoopOptions(
+            system_prompt=DEFAULT_SYSTEM_PROMPT,
+            approver=approver,
+            confirmer=confirmer,
+        ),
     )
     return agent, handler
 
@@ -369,18 +375,24 @@ def test_text_reply_emits_full_event_sequence() -> None:
 
     agent_end = events[-1]
     assert isinstance(agent_end, AgentEnd)
-    assert agent_end.text == "您好"
-    assert agent_end.stop_reason == "stop"
-    assert agent_end.abort_reason is None
-    assert agent_end.error is None
+    assert agent_end.outcome is result
+    assert agent_end.outcome.status == "completed"
+    assert agent_end.outcome.code == "NATURAL_STOP"
+    assert agent_end.outcome.completed is False
+    assert agent_end.outcome.artifact is None
+    assert agent_end.outcome.abort_reason is None
+    assert agent_end.outcome.text == "您好"
     assert [m["role"] for m in agent_end.messages] == [
         "system",
         "user",
         "assistant",
     ]
 
+    # 严格模式：自然停不算完成（completed=False）
+    assert result.status == "completed"
+    assert result.code == "NATURAL_STOP"
+    assert result.completed is False
     assert result.text == "您好"
-    assert result.stop_reason == "stop"
 
 
 def test_tool_round_emits_message_and_tool_execution_events() -> None:
@@ -475,7 +487,7 @@ def test_tool_round_emits_message_and_tool_execution_events() -> None:
 
     agent_end = events[-1]
     assert isinstance(agent_end, AgentEnd)
-    assert agent_end.text == "你在朝阳门"
+    assert agent_end.outcome.text == "你在朝阳门"
     assert [m["role"] for m in agent_end.messages] == [
         "system",
         "user",
@@ -484,6 +496,8 @@ def test_tool_round_emits_message_and_tool_execution_events() -> None:
         "assistant",
     ]
     assert result.text == "你在朝阳门"
+    assert result.code == "NATURAL_STOP"
+    assert result.completed is False
 
 
 def test_approval_grant_emits_request_and_resolved_events() -> None:
@@ -519,7 +533,7 @@ def test_approval_grant_emits_request_and_resolved_events() -> None:
     assert tool_end.is_error is False
     assert handler.calls == 1
     assert result.text == "已完成"
-    assert result.stop_reason == "stop"
+    assert result.code == "NATURAL_STOP"
 
 
 def test_approval_denied_emits_resolved_denied_and_tool_error() -> None:
@@ -541,7 +555,7 @@ def test_approval_denied_emits_resolved_denied_and_tool_error() -> None:
 
     assert handler.calls == 0
     assert result.text == "好的，已取消"
-    assert result.stop_reason == "stop"
+    assert result.code == "NATURAL_STOP"
 
 
 def test_commit_tool_approval_channels_include_both() -> None:
@@ -590,7 +604,7 @@ def test_approval_pending_emits_resolved_pending() -> None:
 
     assert handler.calls == 0
     assert result.text == "已提交审批，请稍后确认"
-    assert result.stop_reason == "stop"
+    assert result.code == "NATURAL_STOP"
 
 
 def test_invalid_tool_call_emits_tool_call_invalid_and_receipt_events() -> None:
@@ -644,7 +658,7 @@ def test_invalid_tool_call_emits_tool_call_invalid_and_receipt_events() -> None:
     assert turn_end.round_no == 1
     assert turn_end.tool_results == ()
     assert result.text == "我重新问一下"
-    assert result.stop_reason == "stop"
+    assert result.code == "NATURAL_STOP"
 
 
 def test_llm_error_closes_events_and_reraises() -> None:
@@ -653,7 +667,7 @@ def test_llm_error_closes_events_and_reraises() -> None:
     agent = _agent(llm)
     events: list[AgentEvent] = []
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         return await agent.run("你好", on_event=events.append)
 
     with pytest.raises(LLMError, match="凭证无效"):
@@ -683,8 +697,10 @@ def test_llm_error_closes_events_and_reraises() -> None:
 
     agent_end = events[-1]
     assert isinstance(agent_end, AgentEnd)
-    assert agent_end.stop_reason == "error"
-    assert agent_end.error == "凭证无效"
+    assert agent_end.outcome.status == "failed"
+    assert agent_end.outcome.code == "LLM_ERROR"
+    assert agent_end.outcome.message == "凭证无效"
+    assert agent_end.outcome.text == ""
     assert [m["role"] for m in agent_end.messages] == ["system"]
 
 
@@ -694,7 +710,7 @@ def test_abort_before_first_delta_emits_discarded_events() -> None:
     agent = _agent(llm)
     events: list[AgentEvent] = []
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         task = asyncio.ensure_future(agent.run("你好", on_event=events.append))
         await asyncio.wait_for(llm.started.wait(), timeout=1.0)
         assert agent.abort("ui") is True
@@ -725,12 +741,15 @@ def test_abort_before_first_delta_emits_discarded_events() -> None:
 
     agent_end = events[-1]
     assert isinstance(agent_end, AgentEnd)
-    assert agent_end.stop_reason == "aborted"
-    assert agent_end.abort_reason == "ui"
-    assert agent_end.text == ""
+    assert agent_end.outcome.status == "aborted"
+    assert agent_end.outcome.code == "ABORTED"
+    assert agent_end.outcome.abort_reason == "ui"
+    assert agent_end.outcome.text == ""
     assert [m["role"] for m in agent_end.messages] == ["system"]
 
-    assert result.stop_reason == "aborted"
+    assert result.status == "aborted"
+    assert result.code == "ABORTED"
+    assert result.abort_reason == "ui"
     assert result.text == ""
 
 
@@ -740,7 +759,7 @@ def test_abort_with_partial_text_emits_message_end_not_discarded() -> None:
     agent = _agent(llm)
     events: list[AgentEvent] = []
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         task = asyncio.ensure_future(agent.run("你好", on_event=events.append))
         await asyncio.wait_for(llm.started.wait(), timeout=1.0)
         assert agent.abort("ui") is True
@@ -769,16 +788,19 @@ def test_abort_with_partial_text_emits_message_end_not_discarded() -> None:
 
     agent_end = events[-1]
     assert isinstance(agent_end, AgentEnd)
-    assert agent_end.stop_reason == "aborted"
-    assert agent_end.abort_reason == "ui"
-    assert agent_end.text == "说到一半"
+    assert agent_end.outcome.status == "aborted"
+    assert agent_end.outcome.code == "ABORTED"
+    assert agent_end.outcome.abort_reason == "ui"
+    assert agent_end.outcome.text == "说到一半"
     assert [m["role"] for m in agent_end.messages] == [
         "system",
         "user",
         "assistant",
     ]
 
-    assert result.stop_reason == "aborted"
+    assert result.status == "aborted"
+    assert result.code == "ABORTED"
+    assert result.abort_reason == "ui"
     assert result.text == "说到一半"
 
 
@@ -839,9 +861,11 @@ def test_abnormal_terminal_emits_turn_end_with_length_and_no_tool_events() -> No
 
     agent_end = events[-1]
     assert isinstance(agent_end, AgentEnd)
-    assert agent_end.stop_reason == "length"
-    assert agent_end.text == "说到一半"
-    assert result.stop_reason == "length"
+    assert agent_end.outcome.status == "failed"
+    assert agent_end.outcome.code == "OUTPUT_TRUNCATED"
+    assert agent_end.outcome.text == "说到一半"
+    assert result.status == "failed"
+    assert result.code == "OUTPUT_TRUNCATED"
     assert result.text == "说到一半"
 
 
@@ -864,11 +888,11 @@ def test_listener_exception_is_isolated_from_loop(
         seen.append(event.type)
         raise RuntimeError("listener boom")
 
-    with caplog.at_level(logging.ERROR, logger="order_agent.agent.loop"):
+    with caplog.at_level(logging.ERROR, logger="order_agent.agent.emitter"):
         result = asyncio.run(agent.run("你好", on_event=bad_listener))
 
     assert result.text == "ok"
-    assert result.stop_reason == "stop"
+    assert result.code == "NATURAL_STOP"
     assert seen[0] == "agent_start"
     assert seen[-1] == "agent_end"
     assert "agent event listener failed" in caplog.text

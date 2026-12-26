@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from order_agent.runtime.contracts import ExecutionContext, ToolCall
 from order_agent.runtime.executor import ToolRuntime
 from order_agent.runtime.registry import ToolRegistry
-from order_agent.toolchain import build_toolchain
+from order_agent.toolchain import ToolchainOptions, build_toolchain
 from order_agent.tools.shell import (
     POLICY_TIMEOUT_S,
     SHELL_PERMISSION,
@@ -227,15 +227,17 @@ def test_runtime_executes_shell_after_both_credentials(tmp_path: Path) -> None:
 
 def test_toolchain_mounts_shell_only_when_enabled(tmp_path: Path) -> None:
     """tutorial 载体默认不挂；显式开关才进快照并授予权限。"""
-    default_chain = build_toolchain(include_local=True)
+    default_chain = build_toolchain(options=ToolchainOptions(include_local=True))
     assert "local_shell" not in default_chain.tool_names
     assert SHELL_PERMISSION not in default_chain.permissions
 
     enabled = build_toolchain(
-        include_local=True,
-        include_shell=True,
-        include_fs_tools=True,
-        workspace=tmp_path,
+        options=ToolchainOptions(
+            include_local=True,
+            include_shell=True,
+            include_fs_tools=True,
+            workspace=tmp_path,
+        ),
     )
     assert "local_shell" in enabled.tool_names
     assert "local_fs_read" in enabled.tool_names

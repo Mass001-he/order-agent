@@ -23,7 +23,7 @@ from order_agent.llm.contracts import (
     StreamEvent,
     ToolCallRequest,
 )
-from order_agent.toolchain import build_toolchain
+from order_agent.toolchain import ToolchainOptions, build_toolchain
 
 # ---------------------------------------------------------------- 假 LLM
 
@@ -118,23 +118,15 @@ def _patch_llm(
 
 def _patch_toolchain(
     monkeypatch: pytest.MonkeyPatch,
-) -> list[dict[str, Any]]:
-    """替换 toolchain_session，记录调用参数并返回只挂本地工具的工具链。"""
-    captured: list[dict[str, Any]] = []
+) -> list[ToolchainOptions]:
+    """替换 toolchain_session，记录选项快照并返回只挂本地工具的工具链。"""
+    captured: list[ToolchainOptions] = []
 
     @asynccontextmanager
-    async def fake_session(specs: Any, **kwargs: Any):
-        captured.append(kwargs)
-        chain = build_toolchain(
-            include_local=kwargs.get("include_local", True),
-            include_shell=kwargs.get("include_shell", False),
-            include_fs_tools=kwargs.get("include_fs_tools", False),
-            allowlist=kwargs.get("allowlist"),
-            user_id=kwargs.get("user_id", "cust-1001"),
-            tenant_id=kwargs.get("tenant_id", "demo-tenant"),
-            approval_store=kwargs.get("approval_store"),
-        )
-        yield chain
+    async def fake_session(specs: Any, options: ToolchainOptions | None = None):
+        opts = options or ToolchainOptions()
+        captured.append(opts)
+        yield build_toolchain(options=opts)
 
     monkeypatch.setattr(main_module, "toolchain_session", fake_session)
     return captured
@@ -176,11 +168,11 @@ def test_default_mode_mounts_tools_and_calls_llm(
     main_module.main([])
 
     out = capsys.readouterr().out
-    assert "已挂载 3 个工具" in out
+    assert "已挂载 4 个工具" in out
     assert "助手> 推荐生椰拿铁大杯" in out
-    assert captured[0]["include_local"] is True
-    assert captured[0]["include_mcp"] is True
-    assert captured[0]["tenant_id"] == "tenant_a"
+    assert captured[0].include_local is True
+    assert captured[0].include_mcp is True
+    assert captured[0].tenant_id == "tenant_a"
 
     request = created[0].requests[0]
     assert request["tools"]
@@ -198,8 +190,8 @@ def test_mcp_only_mode_excludes_local_tools(
 
     main_module.main(["--mcp-only"])
 
-    assert captured[0]["include_local"] is False
-    assert captured[0]["include_mcp"] is True
+    assert captured[0].include_local is False
+    assert captured[0].include_mcp is True
 
 
 def test_local_only_mode_skips_mcp(
@@ -213,8 +205,8 @@ def test_local_only_mode_skips_mcp(
 
     main_module.main(["--local-only"])
 
-    assert captured[0]["include_local"] is True
-    assert captured[0]["include_mcp"] is False
+    assert captured[0].include_local is True
+    assert captured[0].include_mcp is False
 
 
 def test_allow_permission_narrows_the_snapshot(
@@ -230,7 +222,7 @@ def test_allow_permission_narrows_the_snapshot(
     main_module.main(["--allow-permission", "profile:read"])
 
     out = capsys.readouterr().out
-    assert captured[0]["allowlist"] == frozenset({"profile:read"})
+    assert captured[0].allowlist == frozenset({"profile:read"})
     assert "已授予权限：profile:read" in out
 
 
@@ -245,7 +237,7 @@ def test_tenant_id_flag_overrides_agent_tenant(
 
     main_module.main(["--local-only", "--tenant-id", "tenant_b"])
 
-    assert captured[0]["tenant_id"] == "tenant_b"
+    assert captured[0].tenant_id == "tenant_b"
 
 
 def test_list_tools_prints_mounted_tools(
@@ -258,7 +250,7 @@ def test_list_tools_prints_mounted_tools(
     main_module.main(["--list-tools"])
 
     out = capsys.readouterr().out
-    assert "共挂载 3 个工具" in out
+    assert "共挂载 4 个工具" in out
     assert "local_get_user_location" in out
     assert "permission=profile:read" in out
 
@@ -270,9 +262,9 @@ def test_chat_only_mode_does_not_open_a_toolchain(
     calls: list[dict[str, Any]] = []
 
     @asynccontextmanager
-    async def fake_session(specs: Any, **kwargs: Any):
-        calls.append(kwargs)
-        yield build_toolchain(include_local=True)
+    async def fake_session(specs: Any, options: ToolchainOptions | None = None):
+        calls.append(options)
+        yield build_toolchain(options=options or ToolchainOptions())
 
     monkeypatch.setattr(main_module, "toolchain_session", fake_session)
     monkeypatch.setattr(
@@ -332,9 +324,9 @@ def test_default_mode_does_not_mount_shell_or_fs_tools(
 
     main_module.main([])
 
-    assert captured[0]["include_shell"] is False
-    assert captured[0]["include_fs_tools"] is False
-    assert "已挂载 3 个工具" in capsys.readouterr().out
+    assert captured[0].include_shell is False
+    assert captured[0].include_fs_tools is False
+    assert "已挂载 4 个工具" in capsys.readouterr().out
 
 
 def test_enable_shell_flag_mounts_the_shell_tool(
@@ -347,7 +339,7 @@ def test_enable_shell_flag_mounts_the_shell_tool(
     main_module.main(["--local-only", "--enable-shell", "--list-tools"])
 
     out = capsys.readouterr().out
-    assert "共挂载 4 个工具" in out
+    assert "共挂载 5 个工具" in out
     assert "local_shell" in out
     assert "permission=shell:exec" in out
     assert "需审批" in out
@@ -364,7 +356,7 @@ def test_enable_fs_tools_flag_mounts_readonly_tools(
     main_module.main(["--local-only", "--enable-fs-tools", "--list-tools"])
 
     out = capsys.readouterr().out
-    assert "共挂载 6 个工具" in out
+    assert "共挂载 7 个工具" in out
     for name in ("local_fs_read", "local_fs_list", "local_fs_grep"):
         assert name in out
     assert "permission=fs:read" in out

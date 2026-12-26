@@ -11,7 +11,7 @@ import pytest
 
 from order_agent.runtime.contracts import ExecutionContext, ToolBusinessError, ToolCall
 from order_agent.runtime.registry import ToolDefinition
-from order_agent.toolchain import build_toolchain
+from order_agent.toolchain import ToolchainOptions, build_toolchain
 from order_agent.tools import build_fs_tools
 from order_agent.tools.fs_read import MAX_FILE_BYTES
 from order_agent.tools.fs_scope import (
@@ -270,9 +270,11 @@ def test_fs_tools_execute_through_toolchain_runtime(tmp_path: Path) -> None:
     """经工具链装配后可免审批执行，越界路径被业务错误拦下。"""
     _sample_workspace(tmp_path)
     chain = build_toolchain(
-        include_local=True,
-        include_fs_tools=True,
-        workspace=tmp_path,
+        options=ToolchainOptions(
+            include_local=True,
+            include_fs_tools=True,
+            workspace=tmp_path,
+        ),
     )
     assert FS_READ_PERMISSION in chain.permissions
 

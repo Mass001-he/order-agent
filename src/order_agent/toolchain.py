@@ -44,6 +44,56 @@ DEFAULT_USER_ID = "cust-1001"
 DEFAULT_TENANT_ID = "demo-tenant"
 
 
+@dataclass(frozen=True, slots=True)
+class ToolchainOptions:
+    """工具链装配选项：一次会话挂载什么、以谁的身份挂。
+
+    由 :func:`build_toolchain` 与 :func:`toolchain_session` 共用：
+    连接期行为（include_mcp / degrade_on_mcp_failure / connector / on_notice）
+    只被 :func:`toolchain_session` 使用，:func:`build_toolchain` 忽略它们。
+
+    Attributes:
+        include_local: 是否挂载本地画像工具。
+        include_shell: 是否挂载 local_shell（教学载体，默认不挂）。
+        include_fs_tools: 是否挂载只读文件工具（默认不挂）。
+        include_mcp: 是否连接 MCP Server（仅连接期使用）。
+        allowlist: 权限白名单；None 表示按已挂载工具的声明全量授予。
+        disabled_servers: 启动时就被禁用的 MCP Server 名。
+        denied_tools: 被策略拉黑的工具名；None 表示由 toolchain_session 从 .env 里读。
+        user_id: 会话用户标识。
+        tenant_id: 会话租户标识。
+        approval_store: 审批存储；传给运行时做闸门 6/7 的凭证原子消费。
+        trace_id: 会话追踪 ID；None 时自动生成。
+        workspace: 新工具的工作区根目录（shell cwd 与只读文件沙箱）。
+        env_path: .env 文件位置；用于运行时轮询禁用名单，
+            也用于 shell 子进程环境剥离。
+        degrade_on_mcp_failure: MCP 全挂时是否降级为"只用本地工具"继续跑
+            （仅连接期使用）。
+        connector: 连接器，默认用真实连接；测试可注入假连接器（仅连接期使用）。
+        on_notice: 提示回调（打印告警用），默认丢弃（仅连接期使用）。
+    """
+
+    # 挂载选择
+    include_local: bool = True
+    include_shell: bool = False
+    include_fs_tools: bool = False
+    include_mcp: bool = True
+    allowlist: frozenset[str] | None = None
+    disabled_servers: frozenset[str] = frozenset()
+    denied_tools: frozenset[str] | None = None
+    # 会话身份与运行时依赖
+    user_id: str = DEFAULT_USER_ID
+    tenant_id: str = DEFAULT_TENANT_ID
+    approval_store: ApprovalStore | None = None
+    trace_id: str | None = None
+    workspace: Path | None = None
+    env_path: Path | None = None
+    # 连接期行为（仅 toolchain_session 使用）
+    degrade_on_mcp_failure: bool = True
+    connector: Connector | None = None
+    on_notice: Callable[[str], None] | None = None
+
+
 @dataclass
 class _LiveState:
     """会话期间可变的运行时状态。
@@ -188,40 +238,31 @@ def _is_denied_name(name: str, denied_tools: frozenset[str]) -> bool:
 def build_toolchain(
     discovered: Sequence[DiscoveredServer] = (),
     *,
-    include_local: bool = True,
-    include_shell: bool = False,
-    include_fs_tools: bool = False,
-    allowlist: frozenset[str] | None = None,
-    disabled_servers: frozenset[str] = frozenset(),
-    denied_tools: frozenset[str] = frozenset(),
-    approval_store: ApprovalStore | None = None,
-    trace_id: str | None = None,
-    workspace: Path | None = None,
-    user_id: str = DEFAULT_USER_ID,
-    tenant_id: str = DEFAULT_TENANT_ID,
-    env_path: Path | None = None,
+    options: ToolchainOptions | None = None,
 ) -> ToolChain:
     """把本地工具与远端工具装配成一条工具链。
 
     Args:
         discovered: 已连接的 MCP Server（可为空）。
-        include_local: 是否挂载本地画像工具。
-        include_shell: 是否挂载 local_shell（教学载体，默认不挂）。
-        include_fs_tools: 是否挂载只读文件工具（默认不挂）。
-        allowlist: 权限白名单；None 表示按已挂载工具的声明全量授予。
-        disabled_servers: 启动时就被禁用的 MCP Server 名。
-        denied_tools: 被策略拉黑的工具名；命中的工具不进快照、不授予权限。
-        approval_store: 审批存储；传给运行时做闸门 6/7 的凭证原子消费。
-        trace_id: 会话追踪 ID；None 时自动生成。
-        workspace: 新工具的工作区根目录（shell cwd 与只读文件沙箱）。
-        user_id: 会话用户标识。
-        tenant_id: 会话租户标识。
-        env_path: .env 文件位置；用于运行时轮询禁用名单，
-            也用于 shell 子进程环境剥离。
+        options: 装配选项；为 None 时用默认值（只挂本地画像工具）。
 
     Returns:
         装配好的工具链。
     """
+    opts = options or ToolchainOptions()
+    include_local = opts.include_local
+    include_shell = opts.include_shell
+    include_fs_tools = opts.include_fs_tools
+    allowlist = opts.allowlist
+    disabled_servers = opts.disabled_servers
+    denied_tools = opts.denied_tools or frozenset()
+    approval_store = opts.approval_store
+    trace_id = opts.trace_id
+    workspace = opts.workspace
+    user_id = opts.user_id
+    tenant_id = opts.tenant_id
+    env_path = opts.env_path
+
     registry = ToolRegistry()
     routes: dict[str, str] = {}
     healthy: set[str] = set()
@@ -328,44 +369,14 @@ def build_toolchain(
 @asynccontextmanager
 async def toolchain_session(
     specs: Sequence[ServerSpec],
-    *,
-    include_local: bool = True,
-    include_shell: bool = False,
-    include_fs_tools: bool = False,
-    include_mcp: bool = True,
-    allowlist: frozenset[str] | None = None,
-    disabled_servers: frozenset[str] = frozenset(),
-    denied_tools: frozenset[str] | None = None,
-    approval_store: ApprovalStore | None = None,
-    trace_id: str | None = None,
-    workspace: Path | None = None,
-    user_id: str = DEFAULT_USER_ID,
-    tenant_id: str = DEFAULT_TENANT_ID,
-    degrade_on_mcp_failure: bool = True,
-    connector: Connector | None = None,
-    on_notice: Callable[[str], None] | None = None,
-    env_path: Path | None = None,
+    options: ToolchainOptions | None = None,
 ) -> AsyncIterator[ToolChain]:
     """打开一条工具链，并在整个上下文期间保持 MCP 连接存活。
 
     Args:
         specs: MCP Server 配置。
-        include_local: 是否挂载本地画像工具。
-        include_shell: 是否挂载 local_shell（默认不挂）。
-        include_fs_tools: 是否挂载只读文件工具（默认不挂）。
-        include_mcp: 是否连接 MCP Server。
-        allowlist: 权限白名单；None 表示不限制。
-        disabled_servers: 启动时就被禁用的 MCP Server 名。
-        denied_tools: 被策略拉黑的工具名；None 表示从 .env 里读。
-        approval_store: 审批存储；传给运行时做闸门 6/7 的凭证消费。
-        trace_id: 会话追踪 ID；None 时自动生成。
-        workspace: 新工具的工作区根目录。
-        user_id: 会话用户标识。
-        tenant_id: 会话租户标识。
-        degrade_on_mcp_failure: MCP 全挂时是否降级为"只用本地工具"继续跑。
-        connector: 连接器，默认用真实连接；测试可注入假连接器。
-        on_notice: 提示回调（打印告警用），默认丢弃。
-        env_path: .env 文件位置；用于运行时轮询禁用名单。
+        options: 装配选项；为 None 时用默认值（只挂本地画像工具、不连 MCP）。
+            其中 denied_tools 为 None 时从 options.env_path 指向的 .env 里读。
 
     Yields:
         装配好的工具链。
@@ -373,39 +384,28 @@ async def toolchain_session(
     Raises:
         RuntimeError: MCP 全部连接失败且不允许降级。
     """
-    notice: Callable[[str], None] = on_notice or (lambda _message: None)
+    opts = options or ToolchainOptions()
+    notice: Callable[[str], None] = opts.on_notice or (lambda _message: None)
     servers: list[DiscoveredServer] = []
+    denied_tools = opts.denied_tools
     if denied_tools is None:
-        denied_tools = read_denied_tools(env_path)
+        denied_tools = read_denied_tools(opts.env_path)
+    resolved = replace(opts, denied_tools=denied_tools)
 
     async with AsyncExitStack() as stack:
-        if include_mcp and specs:
+        if opts.include_mcp and specs:
             try:
                 servers = list(
                     await stack.enter_async_context(
-                        connect_servers(specs, connector=connector)
+                        connect_servers(specs, connector=opts.connector)
                     )
                 )
             except Exception as exc:
-                if not degrade_on_mcp_failure:
+                if not opts.degrade_on_mcp_failure:
                     raise
                 notice(f"MCP 连接失败：{exc}（本次降级为只用本地工具）")
-        elif include_mcp:
+        elif opts.include_mcp:
             notice("没有配置任何 MCP Server，本次只用本地工具。")
 
-        chain = build_toolchain(
-            servers,
-            include_local=include_local,
-            include_shell=include_shell,
-            include_fs_tools=include_fs_tools,
-            allowlist=allowlist,
-            disabled_servers=disabled_servers,
-            denied_tools=denied_tools,
-            approval_store=approval_store,
-            trace_id=trace_id,
-            workspace=workspace,
-            user_id=user_id,
-            tenant_id=tenant_id,
-            env_path=env_path,
-        )
+        chain = build_toolchain(servers, options=resolved)
         yield chain

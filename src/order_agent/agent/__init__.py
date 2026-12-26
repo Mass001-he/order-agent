@@ -1,6 +1,24 @@
-"""Agent 层：提示词、工具调用适配、事件契约与主循环。"""
+"""Agent 层：提示词、契约、护栏、工具调用适配、事件与主循环。"""
 
-from .contracts import TurnResult, TurnStopReason
+from .contracts import (
+    CODE_ABORTED,
+    CODE_GUARD_ERROR,
+    CODE_INTERNAL_ERROR,
+    CODE_LLM_ERROR,
+    CODE_MAX_TURNS_EXCEEDED,
+    CODE_NATURAL_STOP,
+    CODE_NO_PROGRESS,
+    CODE_OUTPUT_TRUNCATED,
+    CODE_STOP_REQUESTED,
+    CODE_TASK_COMPLETED,
+    GuardVerdict,
+    LoopResult,
+    RunOutcome,
+    RunStatus,
+    StopKind,
+    ToolTermination,
+    TurnReport,
+)
 from .events import (
     AgentEnd,
     AgentEvent,
@@ -18,32 +36,71 @@ from .events import (
     TurnEnd,
     TurnStart,
 )
-from .loop import BASE_SYSTEM_PROMPT, SCENARIO_HINT, AgentLoop
-from .prompts import SYSTEM_PROMPT
+from .guard import (
+    DEFAULT_MAX_ROUNDS,
+    GuardPolicy,
+    LoopGuard,
+    MaxRoundsGuard,
+    finalize_outcome,
+)
+from .loop import AgentLoop, detect_termination
+from .options import AgentLoopOptions
+from .progress import DEFAULT_STAGNATION_WINDOW, ProgressGuard
+from .prompts import (
+    BASE_SYSTEM_PROMPT,
+    DEFAULT_SYSTEM_PROMPT,
+    SCENARIO_HINT,
+    SYSTEM_PROMPT,
+)
 from .tool_call_adapter import parse_tool_calls, to_provider_tool_message
 
 __all__ = [
     "BASE_SYSTEM_PROMPT",
+    "CODE_ABORTED",
+    "CODE_GUARD_ERROR",
+    "CODE_INTERNAL_ERROR",
+    "CODE_LLM_ERROR",
+    "CODE_MAX_TURNS_EXCEEDED",
+    "CODE_NATURAL_STOP",
+    "CODE_NO_PROGRESS",
+    "CODE_OUTPUT_TRUNCATED",
+    "CODE_STOP_REQUESTED",
+    "CODE_TASK_COMPLETED",
+    "DEFAULT_MAX_ROUNDS",
+    "DEFAULT_STAGNATION_WINDOW",
+    "DEFAULT_SYSTEM_PROMPT",
     "SCENARIO_HINT",
     "SYSTEM_PROMPT",
+    "AgentEnd",
     "AgentEvent",
     "AgentLoop",
+    "AgentLoopOptions",
     "AgentStart",
-    "AgentEnd",
     "ApprovalRequested",
     "ApprovalResolved",
+    "GuardPolicy",
+    "GuardVerdict",
+    "LoopGuard",
+    "LoopResult",
+    "MaxRoundsGuard",
     "MessageDiscarded",
     "MessageEnd",
     "MessageStart",
     "MessageUpdate",
+    "ProgressGuard",
+    "RunOutcome",
+    "RunStatus",
+    "StopKind",
     "ToolCallInvalid",
     "ToolExecutionEnd",
     "ToolExecutionStart",
     "ToolExecutionUpdate",
+    "ToolTermination",
     "TurnEnd",
-    "TurnResult",
+    "TurnReport",
     "TurnStart",
-    "TurnStopReason",
+    "detect_termination",
+    "finalize_outcome",
     "parse_tool_calls",
     "to_provider_tool_message",
 ]

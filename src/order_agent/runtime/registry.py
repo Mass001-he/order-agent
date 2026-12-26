@@ -39,6 +39,9 @@ class ToolDefinition:
             运行时按 Server 整台禁用时，靠它把工具归到对应的 Server。
         precheck: 业务预检查；非空时 runtime 必须在 RBAC 之后、审批之前
             执行且验证通过，否则拒绝调用。None 表示该工具没有业务预检查。
+        terminal: 是否为终止（完成宣告）工具。terminal 工具成功执行即
+            显式宣告任务完成：只有整批工具结果全部为成功执行的 terminal
+            工具时，loop 内核才终止并以最后一条的完成声明收束本轮。
     """
 
     name: str
@@ -51,6 +54,7 @@ class ToolDefinition:
     source: Literal["local", "mcp"] = "local"
     server: str | None = None
     precheck: BusinessPrecheck | None = None
+    terminal: bool = False
 
     def schema(self) -> ToolSchema:
         """生成给 LLM provider 使用的工具声明。

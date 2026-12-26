@@ -2,12 +2,12 @@
 
 覆盖点：
 1. 工具执行中中止：在飞 handler 被及时中断，其余 tool_call 补 ABORTED 回执，
-   本轮以 TurnResult(stop_reason="aborted") 结束，历史中 assistant tool_calls
+   本轮以 RunOutcome(status="aborted") 结束，历史中 assistant tool_calls
    与 tool 回执仍成对；
 2. 中止后下一轮可以继续，历史成对可发给模型；
 3. ABORTED 不计入同参重调预算；
 4. 等待 LLM 期间中止：撤掉本轮 user 消息，不留孤儿；
-5. 审批回调里触发中止：handler 不执行，同样以 stop_reason="aborted" 结束；
+5. 审批回调里触发中止：handler 不执行，同样以 status="aborted" 结束；
 6. 跨线程调用 abort() 有效；空闲时 abort() 返回 False；
 7. LLM 响应自带 stop_reason="aborted" 且带部分文本：保留为 assistant 消息。
 """
@@ -21,7 +21,12 @@ from typing import Any
 
 import pytest
 
-from order_agent.agent.loop import AgentLoop, TurnResult
+from order_agent.agent import (
+    DEFAULT_SYSTEM_PROMPT,
+    AgentLoop,
+    AgentLoopOptions,
+    RunOutcome,
+)
 from order_agent.llm.contracts import (
     ChatDelta,
     ChatResponse,
@@ -241,9 +246,15 @@ def test_abort_interrupts_tool_and_fills_aborted_receipts() -> None:
             ),
         ]
     )
-    agent = AgentLoop(llm, snapshot, _runtime(snapshot), _context())
+    agent = AgentLoop(
+        llm,
+        snapshot,
+        _runtime(snapshot),
+        _context(),
+        options=AgentLoopOptions(system_prompt=DEFAULT_SYSTEM_PROMPT),
+    )
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         task = asyncio.ensure_future(agent.run("查一下"))
         await asyncio.wait_for(handler.started.wait(), timeout=1.0)
         assert agent.abort("ctrl+c") is True
@@ -251,7 +262,8 @@ def test_abort_interrupts_tool_and_fills_aborted_receipts() -> None:
 
     result = asyncio.run(scenario())
 
-    assert result.stop_reason == "aborted"
+    assert result.status == "aborted"
+    assert result.code == "ABORTED"
     assert result.abort_reason == "ctrl+c"
     assert result.text == ""
     assert handler.calls == 1
@@ -276,9 +288,15 @@ def test_next_turn_continues_after_abort_with_paired_history() -> None:
             ChatResponse(content="第二轮答复"),
         ]
     )
-    agent = AgentLoop(llm, snapshot, _runtime(snapshot), _context())
+    agent = AgentLoop(
+        llm,
+        snapshot,
+        _runtime(snapshot),
+        _context(),
+        options=AgentLoopOptions(system_prompt=DEFAULT_SYSTEM_PROMPT),
+    )
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         task = asyncio.ensure_future(agent.run("第一问"))
         await asyncio.wait_for(handler.started.wait(), timeout=1.0)
         agent.abort("ctrl+c")
@@ -287,8 +305,10 @@ def test_next_turn_continues_after_abort_with_paired_history() -> None:
     first = asyncio.run(scenario())
     second = asyncio.run(agent.run("第二问"))
 
-    assert first.stop_reason == "aborted"
-    assert second.stop_reason == "stop"
+    assert first.status == "aborted"
+    assert first.code == "ABORTED"
+    assert second.status == "completed"
+    assert second.code == "NATURAL_STOP"
     assert second.text == "第二轮答复"
     second_request = llm.requests[1]["messages"]
     roles = [m.get("role") for m in second_request]
@@ -313,23 +333,28 @@ def test_aborted_result_does_not_consume_retry_budget() -> None:
         snapshot,
         _runtime(snapshot),
         _context(),
-        call_retry_budget=1,
+        options=AgentLoopOptions(
+            system_prompt=DEFAULT_SYSTEM_PROMPT,
+            call_retry_budget=1,
+        ),
     )
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         for prompt in ("第一问", "第二问"):
             handler.started.clear()
             task = asyncio.ensure_future(agent.run(prompt))
             await asyncio.wait_for(handler.started.wait(), timeout=1.0)
             assert agent.abort("test") is True
             result = await asyncio.wait_for(task, timeout=2.0)
-            assert result.stop_reason == "aborted"
+            assert result.status == "aborted"
+            assert result.code == "ABORTED"
             assert result.abort_reason == "test"
         return await agent.run("第三问")
 
     final = asyncio.run(scenario())
 
-    assert final.stop_reason == "stop"
+    assert final.status == "completed"
+    assert final.code == "NATURAL_STOP"
     assert final.text == "第三次执行成功"
     assert handler.calls == 3
     receipts = [
@@ -346,9 +371,15 @@ def test_abort_while_waiting_llm_rolls_back_user_message() -> None:
     """等待 LLM 响应期间中止：本轮 user 消息是孤儿，需撤掉。"""
     llm = HangingLLM()
     snapshot = _snapshot(HangingHandler())
-    agent = AgentLoop(llm, snapshot, _runtime(snapshot), _context())
+    agent = AgentLoop(
+        llm,
+        snapshot,
+        _runtime(snapshot),
+        _context(),
+        options=AgentLoopOptions(system_prompt=DEFAULT_SYSTEM_PROMPT),
+    )
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         task = asyncio.ensure_future(agent.run("你好"))
         await asyncio.wait_for(llm.started.wait(), timeout=1.0)
         assert agent.abort("ui") is True
@@ -356,7 +387,8 @@ def test_abort_while_waiting_llm_rolls_back_user_message() -> None:
 
     result = asyncio.run(scenario())
 
-    assert result.stop_reason == "aborted"
+    assert result.status == "aborted"
+    assert result.code == "ABORTED"
     assert result.abort_reason == "ui"
     assert result.text == ""
     assert llm.calls == 1
@@ -367,11 +399,18 @@ def test_aborted_llm_response_with_partial_keeps_assistant_message() -> None:
     """LLM 响应自带 stop_reason="aborted" 且带部分文本：保留为 assistant 消息。"""
     llm = FakeLLM([ChatResponse(content="说到一半", stop_reason="aborted")])
     snapshot = _snapshot(HangingHandler())
-    agent = AgentLoop(llm, snapshot, _runtime(snapshot), _context())
+    agent = AgentLoop(
+        llm,
+        snapshot,
+        _runtime(snapshot),
+        _context(),
+        options=AgentLoopOptions(system_prompt=DEFAULT_SYSTEM_PROMPT),
+    )
 
     result = asyncio.run(agent.run("你好"))
 
-    assert result.stop_reason == "aborted"
+    assert result.status == "aborted"
+    assert result.code == "ABORTED"
     assert result.text == "说到一半"
     assert [m.get("role") for m in agent.messages] == [
         "system",
@@ -403,13 +442,17 @@ def test_abort_from_approver_skips_handler() -> None:
         snapshot,
         _runtime(snapshot),
         _context(),
-        approver=approver,
+        options=AgentLoopOptions(
+            system_prompt=DEFAULT_SYSTEM_PROMPT,
+            approver=approver,
+        ),
     )
     holder["agent"] = agent
 
     result = asyncio.run(agent.run("执行高风险操作"))
 
-    assert result.stop_reason == "aborted"
+    assert result.status == "aborted"
+    assert result.code == "ABORTED"
     assert result.abort_reason == "ui"
     assert handler.calls == 0
     roles = [m.get("role") for m in agent.messages]
@@ -423,11 +466,17 @@ def test_abort_is_thread_safe_and_idle_returns_false() -> None:
     handler = HangingHandler()
     snapshot = _snapshot(handler)
     llm = FakeLLM([_tool_response(("c1", "local_demo", "{}"))])
-    agent = AgentLoop(llm, snapshot, _runtime(snapshot), _context())
+    agent = AgentLoop(
+        llm,
+        snapshot,
+        _runtime(snapshot),
+        _context(),
+        options=AgentLoopOptions(system_prompt=DEFAULT_SYSTEM_PROMPT),
+    )
 
     assert agent.abort("ui") is False
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         task = asyncio.ensure_future(agent.run("查"))
         await asyncio.wait_for(handler.started.wait(), timeout=1.0)
         accepted = await asyncio.to_thread(agent.abort, "button")
@@ -436,7 +485,8 @@ def test_abort_is_thread_safe_and_idle_returns_false() -> None:
 
     result = asyncio.run(scenario())
 
-    assert result.stop_reason == "aborted"
+    assert result.status == "aborted"
+    assert result.code == "ABORTED"
     assert result.abort_reason == "button"
     assert agent.abort("ui") is False
     assert handler.calls == 1

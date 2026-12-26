@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from order_agent.agent.loop import AgentLoop
+from order_agent.agent.options import AgentLoopOptions
 from order_agent.approvals import (
     ApprovalPending,
     ApprovalRequest,
@@ -670,9 +671,11 @@ def test_loop_returns_approval_pending_and_executes_after_decision(
         env.snapshot,
         env.runtime,
         env.context,
-        approver=gate,
-        confirmer=gate,
-        call_retry_budget=1,
+        options=AgentLoopOptions(
+            approver=gate,
+            confirmer=gate,
+            call_retry_budget=1,
+        ),
     )
 
     first = asyncio.run(agent.run("帮我执行命令"))
@@ -732,9 +735,11 @@ def test_approval_pending_does_not_consume_retry_budget(tmp_path: Path) -> None:
         env.snapshot,
         env.runtime,
         env.context,
-        approver=gate,
-        confirmer=gate,
-        call_retry_budget=1,
+        options=AgentLoopOptions(
+            approver=gate,
+            confirmer=gate,
+            call_retry_budget=1,
+        ),
     )
 
     answer = asyncio.run(agent.run("执行"))
@@ -762,8 +767,10 @@ def test_dual_channel_different_gates_must_both_approve(tmp_path: Path) -> None:
         env.snapshot,
         env.runtime,
         env.context,
-        approver=lambda call, tool: True,
-        confirmer=lambda call, tool: False,
+        options=AgentLoopOptions(
+            approver=lambda call, tool: True,
+            confirmer=lambda call, tool: False,
+        ),
     )
 
     asyncio.run(agent.run("执行"))
@@ -795,8 +802,7 @@ def test_same_gate_object_is_prompted_once(tmp_path: Path) -> None:
         env.snapshot,
         env.runtime,
         env.context,
-        approver=gate,
-        confirmer=gate,
+        options=AgentLoopOptions(approver=gate, confirmer=gate),
     )
 
     answer = asyncio.run(agent.run("执行"))

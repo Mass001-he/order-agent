@@ -2,7 +2,7 @@
 
 事件层级与 pi agent 对齐：
 - agent_start / agent_end：一次 AgentLoop.run() 调用（一次用户输入 = 一个 agent run，
-  结果对应 TurnResult）；
+  结果对应 RunOutcome）；
 - turn_start / turn_end：run() 内部每一轮「一次 LLM 响应 + 该响应触发的工具调用/结果」；
 - message_start / message_update / message_end / message_discarded：消息生命周期
   （user / assistant / tool；message_update 仅 assistant 流式期间）；
@@ -23,7 +23,7 @@ from typing import Any, Literal
 from ..llm.contracts import ChatDelta, ChatResponse, LLMStopReason, Message
 from ..runtime.contracts import ToolResultMessage
 from ..runtime.policy import Effect, Risk
-from .contracts import TurnStopReason
+from .contracts import RunOutcome
 
 # ---------------------------------------------------------------- 生命周期
 
@@ -41,18 +41,13 @@ class AgentEnd:
 
     Attributes:
         messages: 结束时的完整历史快照（含 system 消息）。
-        text: 模型最终文本（与 TurnResult.text 同口径）。
-        stop_reason: 结束原因（与 TurnStopReason 同口径；异常路径为 "error"）。
-        abort_reason: 中止原因；未中止时为 None。
-        error: run() 因异常退出的错误信息；正常/中止返回时为 None。
+        outcome: 本次 run() 的最终结果（与 run() 返回值为同一对象；
+            异常路径为描述失败原因的 RunOutcome，如 failed / LLM_ERROR）。
     """
 
     type: Literal["agent_end"] = field(default="agent_end", init=False)
     messages: tuple[Message, ...]
-    text: str = ""
-    stop_reason: TurnStopReason = "stop"
-    abort_reason: str | None = None
-    error: str | None = None
+    outcome: RunOutcome
 
 
 @dataclass(frozen=True, slots=True)

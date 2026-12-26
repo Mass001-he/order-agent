@@ -15,7 +15,7 @@ from order_agent.permissions import (
     parse_allowlist,
     resolve_grants,
 )
-from order_agent.toolchain import build_toolchain, toolchain_session
+from order_agent.toolchain import ToolchainOptions, build_toolchain, toolchain_session
 from order_agent.tools.local import LOCAL_DEPENDENCY
 
 # ---------------------------------------------------------------- 假数据
@@ -70,15 +70,18 @@ def make_discovered(*tool_names: str) -> list[DiscoveredServer]:
 
 
 def test_local_only_chain_mounts_local_tools() -> None:
-    """只挂本地工具时，工具链里是两个本地画像工具 + 转账工具。"""
-    chain = build_toolchain(include_local=True)
+    """只挂本地工具时，工具链里是两个画像工具 + 转账工具 + 完成宣告工具。"""
+    chain = build_toolchain(options=ToolchainOptions(include_local=True))
 
     assert set(chain.tool_names) == {
         "local_get_user_location",
         "local_get_drink_preference",
         "local_transfer",
+        "finish_task",
     }
-    assert chain.permissions == frozenset({"profile:read", "transfer:execute"})
+    assert chain.permissions == frozenset(
+        {"profile:read", "transfer:execute", "task:finish"}
+    )
     assert LOCAL_DEPENDENCY in chain.healthy_dependencies
 
 
@@ -86,7 +89,7 @@ def test_local_and_mcp_tools_are_merged() -> None:
     """本地工具与 MCP 工具合并进同一条工具链。"""
     chain = build_toolchain(
         make_discovered("query-meals", "create-order"),
-        include_local=True,
+        options=ToolchainOptions(include_local=True),
     )
 
     names = set(chain.tool_names)
@@ -95,7 +98,13 @@ def test_local_and_mcp_tools_are_merged() -> None:
     assert "mcd_create_order" in names
     # 权限按已挂载工具的声明汇总
     assert chain.permissions == frozenset(
-        {"profile:read", "transfer:execute", "mcd:read", "mcd:order"}
+        {
+            "profile:read",
+            "transfer:execute",
+            "task:finish",
+            "mcd:read",
+            "mcd:order",
+        }
     )
 
 
@@ -103,7 +112,7 @@ def test_mcp_only_chain_has_no_local_tools() -> None:
     """只连 MCP 时不挂本地工具。"""
     chain = build_toolchain(
         make_discovered("query-meals"),
-        include_local=False,
+        options=ToolchainOptions(include_local=False),
     )
 
     assert set(chain.tool_names) == {"mcd_query_meals"}
@@ -114,8 +123,10 @@ def test_denied_tools_are_dropped_from_snapshot() -> None:
     """被策略拉黑的工具不进快照，也不授予权限。"""
     chain = build_toolchain(
         make_discovered("query-meals", "create-order"),
-        include_local=True,
-        denied_tools=frozenset({"create-order"}),
+        options=ToolchainOptions(
+            include_local=True,
+            denied_tools=frozenset({"create-order"}),
+        ),
     )
 
     assert "mcd_create_order" not in chain.tool_names
@@ -126,8 +137,10 @@ def test_denied_tools_are_dropped_from_snapshot() -> None:
 def test_denied_local_tools_are_dropped() -> None:
     """本地工具也能按名字拉黑。"""
     chain = build_toolchain(
-        include_local=True,
-        denied_tools=frozenset({"local_get_drink_preference"}),
+        options=ToolchainOptions(
+            include_local=True,
+            denied_tools=frozenset({"local_get_drink_preference"}),
+        ),
     )
 
     assert "local_get_drink_preference" not in chain.tool_names
@@ -138,23 +151,27 @@ def test_allowlist_removes_tools_from_snapshot() -> None:
     """白名单外的工具不进快照，模型也看不见它们。"""
     chain = build_toolchain(
         make_discovered("query-meals", "create-order"),
-        include_local=True,
-        allowlist=frozenset({"profile:read", "mcd:read"}),
+        options=ToolchainOptions(
+            include_local=True,
+            allowlist=frozenset({"profile:read", "mcd:read"}),
+        ),
     )
 
     assert "mcd_query_meals" in chain.tool_names
     assert "mcd_create_order" not in chain.tool_names
     assert "local_get_user_location" in chain.tool_names
     assert chain.permissions == frozenset({"profile:read", "mcd:read"})
-    assert chain.grants.denied_names == ("mcd_create_order", "local_transfer")
+    assert chain.grants.denied_names == (
+        "mcd_create_order",
+        "local_transfer",
+        "finish_task",
+    )
 
 
 def test_context_carries_user_and_permissions() -> None:
     """执行上下文里带上会话身份与已授予权限。"""
     chain = build_toolchain(
-        include_local=True,
-        user_id="cust-2002",
-        allowlist=None,
+        options=ToolchainOptions(include_local=True, user_id="cust-2002"),
     )
 
     assert chain.context.user_id == "cust-2002"
@@ -179,8 +196,7 @@ def test_session_keeps_mcp_connection_alive() -> None:
     async def run() -> tuple[str, ...]:
         async with toolchain_session(
             specs,
-            include_local=False,
-            connector=connector,
+            ToolchainOptions(include_local=False, connector=connector),
         ) as chain:
             return chain.tool_names
 
@@ -198,9 +214,11 @@ def test_session_degrades_to_local_when_mcp_fails() -> None:
     async def run() -> tuple[str, ...]:
         async with toolchain_session(
             specs,
-            connector=connector,
-            degrade_on_mcp_failure=True,
-            on_notice=notices.append,
+            ToolchainOptions(
+                connector=connector,
+                degrade_on_mcp_failure=True,
+                on_notice=notices.append,
+            ),
         ) as chain:
             return chain.tool_names
 
@@ -218,8 +236,10 @@ def test_session_raises_when_mcp_fails_without_degrade() -> None:
     async def run() -> None:
         async with toolchain_session(
             specs,
-            connector=connector,
-            degrade_on_mcp_failure=False,
+            ToolchainOptions(
+                connector=connector,
+                degrade_on_mcp_failure=False,
+            ),
         ):
             pass
 
@@ -249,12 +269,15 @@ def test_merge_allowlists_prefers_cli() -> None:
 
 def test_resolve_grants_without_allowlist_grants_everything() -> None:
     """没有白名单时，按工具声明全量授予权限。"""
-    chain = build_toolchain(make_discovered("query-meals"), include_local=True)
+    chain = build_toolchain(
+        make_discovered("query-meals"),
+        options=ToolchainOptions(include_local=True),
+    )
 
     grants = resolve_grants([], None)
     assert grants.permissions == frozenset()
     assert grants.denied == ()
 
     assert chain.grants.permissions == frozenset(
-        {"profile:read", "transfer:execute", "mcd:read"}
+        {"profile:read", "transfer:execute", "task:finish", "mcd:read"}
     )

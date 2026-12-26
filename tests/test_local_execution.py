@@ -270,6 +270,7 @@ def test_local_tools_are_registered_with_expected_metadata() -> None:
         "local_get_user_location",
         "local_get_drink_preference",
         "local_transfer",
+        "finish_task",
     }
     for name in ("local_get_user_location", "local_get_drink_preference"):
         tool = tools[name]
@@ -292,3 +293,13 @@ def test_local_tools_are_registered_with_expected_metadata() -> None:
     assert transfer.policy.max_retries == 0
     assert transfer.source == "local"
     assert transfer.precheck is not None
+
+    # 完成宣告工具：terminal=True、免审批、无前置依赖
+    finish = tools["finish_task"]
+    assert finish.policy.permission == "task:finish"
+    assert finish.policy.risk == "low"
+    assert finish.policy.effect == "read"
+    assert finish.policy.dependencies == ()
+    assert finish.policy.needs_approval is False
+    assert finish.source == "local"
+    assert finish.terminal is True

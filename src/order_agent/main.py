@@ -30,6 +30,7 @@ import signal
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -39,8 +40,11 @@ from .agent.events import (
     MessageEnd,
     MessageUpdate,
 )
+from .agent.guard import LoopGuard, MaxRoundsGuard
 from .agent.loop import AgentLoop
-from .agent.prompts import SYSTEM_PROMPT
+from .agent.options import AgentLoopOptions
+from .agent.progress import ProgressGuard
+from .agent.prompts import DEFAULT_SYSTEM_PROMPT, SYSTEM_PROMPT
 from .approvals import (
     ApprovalStore,
     GateDecisionInfo,
@@ -73,7 +77,7 @@ from .mcp.connection import DEFAULT_CONFIG_PATH
 from .permissions import merge_allowlists
 from .runtime.contracts import ToolCall
 from .runtime.registry import ToolDefinition
-from .toolchain import ToolChain, toolchain_session
+from .toolchain import ToolChain, ToolchainOptions, toolchain_session
 
 # 结束对话的关键词
 EXIT_WORDS = frozenset({"exit", "quit", "q"})
@@ -357,6 +361,27 @@ def _load_specs(
     return apply_disabled_servers(specs, disabled_servers)
 
 
+def _load_specs_or_degrade(
+    options: ToolchainOptions,
+    mcp_config_path: str,
+) -> tuple[ServerSpec, ...] | None:
+    """按选项读取 MCP 配置；配置不合法时按是否允许降级处理。
+
+    Returns:
+        ServerSpec 列表；None 表示配置错误且不允许降级（已打印错误，调用方结束）。
+    """
+    if not options.include_mcp:
+        return ()
+    try:
+        return _load_specs(mcp_config_path, options.disabled_servers)
+    except ConfigurationError as exc:
+        if not options.include_local:
+            print(f"配置错误: {exc}")
+            return None
+        _notice(f"{exc}（本次降级为只用本地工具）")
+        return ()
+
+
 class _PromptState:
     """审批/确认提示的阻塞状态：SIGINT 处理器据此决定是否打断 input()。"""
 
@@ -616,7 +641,7 @@ async def _repl(agent: AgentLoop, prompting: _PromptState | None = None) -> None
             turn_active = True
             printer = _StreamPrinter()
             try:
-                result = await agent.run(
+                outcome = await agent.run(
                     user_input,
                     on_event=printer.on_event,
                 )
@@ -635,17 +660,22 @@ async def _repl(agent: AgentLoop, prompting: _PromptState | None = None) -> None
             finally:
                 turn_active = False
 
-            if result.stop_reason == "aborted":
+            # 中止 / 护栏叫停 / 失败：本轮没有可展示的最终回复，按状态给出提示
+            if outcome.status == "aborted":
                 print(
-                    f"\n已中止本轮（{result.abort_reason or 'user'}），可继续输入。"
+                    f"\n已中止本轮（{outcome.abort_reason or 'user'}），可继续输入。"
                 )
                 continue
-            if result.stop_reason == "max_rounds":
-                print("达到最大轮次上限，未得到最终回复。")
+            if outcome.status == "stopped":
+                # 护栏叫停（如 MAX_TURNS_EXCEEDED）：打印护栏给出的说明
+                print(outcome.message or "本轮已被护栏停止。")
+                continue
+            if outcome.status == "failed":
+                print(outcome.message or "本轮执行失败。")
                 continue
             if not printer.wrote_any:
                 # 模型没产出任何增量文本（如空回复兜底文案）：回退为一次性打印
-                print(f"助手> {result.text}")
+                print(f"助手> {outcome.text}")
     finally:
         if installed:
             signal.signal(signal.SIGINT, previous_handler)
@@ -653,30 +683,16 @@ async def _repl(agent: AgentLoop, prompting: _PromptState | None = None) -> None
 
 async def _agent_session(
     settings: Settings,
-    *,
-    include_local: bool,
-    include_shell: bool,
-    include_fs_tools: bool,
-    include_mcp: bool,
-    allowlist: frozenset[str] | None,
-    disabled_servers: frozenset[str],
-    user_id: str,
-    tenant_id: str,
+    options: ToolchainOptions,
     mcp_config_path: str,
     approval_store: ApprovalStore,
 ) -> None:
     """Agent 模式：挂载工具链并进入交互对话。"""
     _, _, model = settings.resolve_llm()
 
-    specs: tuple[ServerSpec, ...] = ()
-    if include_mcp:
-        try:
-            specs = _load_specs(mcp_config_path, disabled_servers)
-        except ConfigurationError as exc:
-            if not include_local:
-                print(f"配置错误: {exc}")
-                return
-            _notice(f"{exc}（本次降级为只用本地工具）")
+    specs = _load_specs_or_degrade(options, mcp_config_path)
+    if specs is None:
+        return
 
     # 全项目只经由 llm/ 层访问模型，不在这里直接碰厂商 SDK
     quota = build_quota(settings)
@@ -684,18 +700,7 @@ async def _agent_session(
     try:
         async with toolchain_session(
             specs,
-            include_local=include_local,
-            include_shell=include_shell,
-            include_fs_tools=include_fs_tools,
-            include_mcp=include_mcp,
-            allowlist=allowlist,
-            disabled_servers=disabled_servers,
-            approval_store=approval_store,
-            user_id=user_id,
-            tenant_id=tenant_id,
-            degrade_on_mcp_failure=include_local,
-            on_notice=_notice,
-            env_path=active_env_file(),
+            replace(options, approval_store=approval_store),
         ) as chain:
             if not chain.tool_names:
                 print("没有可用的工具，请检查 MCP 配置与权限白名单。")
@@ -704,17 +709,32 @@ async def _agent_session(
             # 审批与确认走同一个落库 gate：一次交互同时满足两条通道
             prompt_state = _PromptState()
             gate = _make_store_gate(approval_store, chain, prompt_state)
+            # 护栏：无进展护栏（ProgressGuard）先判死循环（连续无进展 → NO_PROGRESS），
+            # 轮次上限（MaxRoundsGuard）兜底；finalize 走严格模式映射
+            guard = LoopGuard(
+                [
+                    ProgressGuard(
+                        stagnation_window=settings.agent_stagnation_window
+                    ),
+                    MaxRoundsGuard(),
+                ]
+            )
             agent = AgentLoop(
                 llm,
                 chain.snapshot,
                 chain.runtime,
                 chain.context,
-                model=model,
-                approver=gate,
-                confirmer=gate,
-                snapshot_provider=chain.refresh,
-                quota=quota,
-                call_retry_budget=settings.agent_call_retry_budget,
+                options=AgentLoopOptions(
+                    system_prompt=DEFAULT_SYSTEM_PROMPT,
+                    model=model,
+                    approver=gate,
+                    confirmer=gate,
+                    snapshot_provider=chain.refresh,
+                    quota=quota,
+                    call_retry_budget=settings.agent_call_retry_budget,
+                    finish_turn=guard.after_turn,
+                    finalize=guard.finalize,
+                ),
             )
             _print_banner(settings, model, chain)
             await _repl(agent, prompt_state)
@@ -725,42 +745,15 @@ async def _agent_session(
 
 
 async def _list_tools(
-    *,
-    include_local: bool,
-    include_shell: bool,
-    include_fs_tools: bool,
-    include_mcp: bool,
-    allowlist: frozenset[str] | None,
-    disabled_servers: frozenset[str],
-    user_id: str,
-    tenant_id: str,
+    options: ToolchainOptions,
     mcp_config_path: str,
 ) -> None:
     """连上工具链并打印挂载的工具清单。"""
-    specs: tuple[ServerSpec, ...] = ()
-    if include_mcp:
-        try:
-            specs = _load_specs(mcp_config_path, disabled_servers)
-        except ConfigurationError as exc:
-            if not include_local:
-                print(f"配置错误: {exc}")
-                return
-            _notice(f"{exc}（本次降级为只用本地工具）")
+    specs = _load_specs_or_degrade(options, mcp_config_path)
+    if specs is None:
+        return
 
-    async with toolchain_session(
-        specs,
-        include_local=include_local,
-        include_shell=include_shell,
-        include_fs_tools=include_fs_tools,
-        include_mcp=include_mcp,
-        allowlist=allowlist,
-        disabled_servers=disabled_servers,
-        user_id=user_id,
-        tenant_id=tenant_id,
-        degrade_on_mcp_failure=include_local,
-        on_notice=_notice,
-        env_path=active_env_file(),
-    ) as chain:
+    async with toolchain_session(specs, options) as chain:
         # 反映 .env 里的最新禁用名单
         chain.refresh()
         disabled = [spec.name for spec in specs if not spec.enabled]
@@ -800,6 +793,29 @@ def _resolve_modes(args: argparse.Namespace) -> tuple[bool, bool]:
     return True, True
 
 
+def _build_toolchain_options(
+    args: argparse.Namespace,
+    settings: Settings,
+    *,
+    include_local: bool,
+    include_mcp: bool,
+) -> ToolchainOptions:
+    """把命令行参数与配置装配成一次会话的工具链选项。"""
+    return ToolchainOptions(
+        include_local=include_local,
+        include_mcp=include_mcp,
+        include_shell=bool(args.enable_shell),
+        include_fs_tools=bool(args.enable_fs_tools),
+        allowlist=merge_allowlists(args.allow_permission, settings.agent_permissions),
+        disabled_servers=parse_disabled_servers(settings.mcp_disabled_servers),
+        user_id=args.user_id or settings.agent_user_id,
+        tenant_id=args.tenant_id or settings.agent_tenant_id,
+        degrade_on_mcp_failure=include_local,
+        on_notice=_notice,
+        env_path=active_env_file(),
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     """order-agent 命令行入口。"""
     _guard_console_encoding()
@@ -818,28 +834,16 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     include_local, include_mcp = _resolve_modes(args)
-    include_shell = bool(args.enable_shell)
-    include_fs_tools = bool(args.enable_fs_tools)
-    allowlist = merge_allowlists(args.allow_permission, settings.agent_permissions)
-    disabled_servers = parse_disabled_servers(settings.mcp_disabled_servers)
-    user_id = args.user_id or settings.agent_user_id
-    tenant_id = args.tenant_id or settings.agent_tenant_id
+    toolchain_options = _build_toolchain_options(
+        args,
+        settings,
+        include_local=include_local,
+        include_mcp=include_mcp,
+    )
 
     if args.list_tools:
         try:
-            asyncio.run(
-                _list_tools(
-                    include_local=include_local,
-                    include_shell=include_shell,
-                    include_fs_tools=include_fs_tools,
-                    include_mcp=include_mcp,
-                    allowlist=allowlist,
-                    disabled_servers=disabled_servers,
-                    user_id=user_id,
-                    tenant_id=tenant_id,
-                    mcp_config_path=args.mcp_config,
-                )
-            )
+            asyncio.run(_list_tools(toolchain_options, args.mcp_config))
         except (ConfigurationError, ValueError) as exc:
             print(f"配置错误: {exc}")
         except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
@@ -870,16 +874,9 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(
             _agent_session(
                 settings,
-                include_local=include_local,
-                include_shell=include_shell,
-                include_fs_tools=include_fs_tools,
-                include_mcp=include_mcp,
-                allowlist=allowlist,
-                disabled_servers=disabled_servers,
-                user_id=user_id,
-                tenant_id=tenant_id,
-                mcp_config_path=args.mcp_config,
-                approval_store=store,
+                toolchain_options,
+                args.mcp_config,
+                store,
             )
         )
     except (ConfigurationError, ValueError, NotImplementedError) as exc:

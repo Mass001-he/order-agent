@@ -20,6 +20,7 @@ import pytest
 from pydantic import ValidationError
 
 from order_agent.agent.loop import AgentLoop
+from order_agent.agent.options import AgentLoopOptions
 from order_agent.llm.contracts import (
     ChatDelta,
     ChatResponse,
@@ -674,8 +675,7 @@ def test_agent_loop_preflight_skips_approval_on_precheck_failure() -> None:
         snapshot,
         runtime,
         _context(),
-        approver=approver,
-        confirmer=confirmer,
+        options=AgentLoopOptions(approver=approver, confirmer=confirmer),
     )
 
     answer = asyncio.run(agent.run("转 60000")).text
@@ -713,8 +713,7 @@ def test_agent_loop_preflight_passes_then_approves_and_executes() -> None:
         snapshot,
         runtime,
         _context(),
-        approver=approver,
-        confirmer=confirmer,
+        options=AgentLoopOptions(approver=approver, confirmer=confirmer),
     )
 
     answer = asyncio.run(agent.run("转 50000")).text
@@ -746,9 +745,11 @@ def test_agent_loop_preflight_failure_counts_toward_retry_budget() -> None:
         snapshot,
         runtime,
         _context(),
-        approver=lambda call, tool: approvals.append(call.id) or True,
-        confirmer=lambda call, tool: True,
-        call_retry_budget=1,
+        options=AgentLoopOptions(
+            approver=lambda call, tool: approvals.append(call.id) or True,
+            confirmer=lambda call, tool: True,
+            call_retry_budget=1,
+        ),
     )
 
     asyncio.run(agent.run("转 60000"))

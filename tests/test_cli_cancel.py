@@ -8,8 +8,8 @@ from typing import Any
 import pytest
 
 from order_agent import main as main_module
+from order_agent.agent import RunOutcome
 from order_agent.agent.events import MessageEnd, MessageUpdate
-from order_agent.agent.loop import TurnResult
 from order_agent.llm.contracts import ChatDelta
 
 
@@ -69,15 +69,15 @@ class StubAgent:
         self.prompts: list[str] = []
         self.aborted = False
 
-    async def run(self, user_prompt: str, **kwargs: Any) -> TurnResult:
+    async def run(self, user_prompt: str, **kwargs: Any) -> RunOutcome:
         """第一轮模拟被中止，第二轮返回正常答复。"""
         self.prompts.append(user_prompt)
         if not self.aborted:
             self.aborted = True
-            return TurnResult(
-                text="", stop_reason="aborted", abort_reason="ctrl+c"
+            return RunOutcome(
+                status="aborted", code="ABORTED", text="", abort_reason="ctrl+c"
             )
-        return TurnResult(text="第二轮答复")
+        return RunOutcome(text="第二轮答复")
 
     def abort(self, reason: str = "user") -> bool:
         """模拟中止接口。"""
@@ -92,7 +92,7 @@ def test_repl_reports_abort_and_keeps_session_alive(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """_repl 收到 stop_reason="aborted"：打印提示后继续接收下一条输入。"""
+    """_repl 收到 status="aborted"：打印提示后继续接收下一条输入。"""
     agent = StubAgent()
     monkeypatch.setattr("builtins.input", _make_input(["第一问", "第二问", "exit"]))
 
@@ -110,10 +110,10 @@ def test_repl_reports_abort_and_keeps_session_alive(
 class StreamingStubAgent:
     """按脚本发射事件的假 Agent。
 
-    每个脚本项对应一次 run()：(每轮 LLM 的增量片段列表, TurnResult)。
+    每个脚本项对应一次 run()：(每轮 LLM 的增量片段列表, RunOutcome)。
     """
 
-    def __init__(self, script: list[tuple[list[list[str]], TurnResult]]) -> None:
+    def __init__(self, script: list[tuple[list[list[str]], RunOutcome]]) -> None:
         self._script = list(script)
         self.prompts: list[str] = []
 
@@ -122,8 +122,8 @@ class StreamingStubAgent:
         user_prompt: str,
         *,
         on_event: Any = None,
-    ) -> TurnResult:
-        """逐轮发射 message_update 与 assistant 的 message_end，返回预定的 TurnResult。"""
+    ) -> RunOutcome:
+        """逐轮发射 message_update 与 assistant 的 message_end，返回预定的 RunOutcome。"""
         self.prompts.append(user_prompt)
         rounds, result = self._script.pop(0)
         for deltas in rounds:
@@ -157,7 +157,7 @@ def test_repl_streams_deltas_once_without_duplicate(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """_repl 流式打印增量文本，不再重复整段打印 result.text。"""
-    agent = StreamingStubAgent([([["你好", "呀"]], TurnResult(text="你好呀"))])
+    agent = StreamingStubAgent([([["你好", "呀"]], RunOutcome(text="你好呀"))])
     monkeypatch.setattr("builtins.input", _make_input(["你好", "exit"]))
 
     asyncio.run(main_module._repl(agent))  # type: ignore[arg-type]
@@ -174,7 +174,7 @@ def test_repl_tool_round_starts_new_prefixed_line_per_llm_round(
 ) -> None:
     """同一轮里多轮 LLM 输出各占一行、各自带一次前缀（收行后复位）。"""
     agent = StreamingStubAgent(
-        [([["我先查一下"], ["你在", "朝阳门"]], TurnResult(text="你在朝阳门"))]
+        [([["我先查一下"], ["你在", "朝阳门"]], RunOutcome(text="你在朝阳门"))]
     )
     monkeypatch.setattr("builtins.input", _make_input(["我在哪", "exit"]))
 
@@ -194,8 +194,11 @@ def test_repl_aborted_partial_text_stays_on_its_line(
         [
             (
                 [["说到一半"]],
-                TurnResult(
-                    text="说到一半", stop_reason="aborted", abort_reason="ctrl+c"
+                RunOutcome(
+                    text="说到一半",
+                    status="aborted",
+                    code="ABORTED",
+                    abort_reason="ctrl+c",
                 ),
             )
         ]
@@ -213,16 +216,25 @@ def test_repl_max_rounds_message_starts_on_new_line(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """达到最大轮次：已流出的中间文本先收行，提示另起一行。"""
+    """被护栏叫停（stopped）：已流出的中间文本先收行，护栏说明另起一行。"""
     agent = StreamingStubAgent(
-        [([["查1"]], TurnResult(text="", stop_reason="max_rounds"))]
+        [
+            (
+                [["查1"]],
+                RunOutcome(
+                    status="stopped",
+                    code="MAX_TURNS_EXCEEDED",
+                    message="任务未完成，已达到 12 轮上限",
+                ),
+            )
+        ]
     )
     monkeypatch.setattr("builtins.input", _make_input(["查", "exit"]))
 
     asyncio.run(main_module._repl(agent))  # type: ignore[arg-type]
 
     out = capsys.readouterr().out
-    assert "助手> 查1\n达到最大轮次上限，未得到最终回复。" in out
+    assert "助手> 查1\n任务未完成，已达到 12 轮上限\n" in out
 
 
 def test_stream_printer_prefixes_once_per_round(

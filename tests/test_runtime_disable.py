@@ -16,6 +16,7 @@ import pytest
 from mcp.types import Tool
 
 from order_agent.agent.loop import AgentLoop
+from order_agent.agent.options import AgentLoopOptions
 from order_agent.llm.contracts import (
     ChatDelta,
     ChatResponse,
@@ -26,7 +27,7 @@ from order_agent.llm.contracts import (
 from order_agent.mcp.config import ServerSpec, read_disabled_servers
 from order_agent.mcp.setup import DiscoveredServer
 from order_agent.runtime.contracts import ToolCall
-from order_agent.toolchain import build_toolchain
+from order_agent.toolchain import ToolchainOptions, build_toolchain
 
 
 class FakeClient:
@@ -80,7 +81,10 @@ def build_chain(env_path: Path):
             tools=(make_remote_tool("query-meals"),),
         ),
     ]
-    return build_toolchain(discovered, env_path=env_path)
+    return build_toolchain(
+        discovered,
+        options=ToolchainOptions(env_path=env_path),
+    )
 
 
 # ---------------------------------------------------------------- 读文件
@@ -321,8 +325,10 @@ def test_agent_loop_hides_disabled_tools_from_model(tmp_path: Path) -> None:
         chain.snapshot,
         chain.runtime,
         chain.context,
-        model="fake-model",
-        snapshot_provider=chain.refresh,
+        options=AgentLoopOptions(
+            model="fake-model",
+            snapshot_provider=chain.refresh,
+        ),
     )
 
     asyncio.run(agent.run("推荐一杯咖啡"))

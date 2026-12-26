@@ -15,6 +15,12 @@ from .local import (
     get_user_location,
 )
 from .shell import build_shell_tools
+from .terminal import (
+    FINISH_TASK_PERMISSION,
+    FINISH_TASK_TOOL_NAME,
+    build_finish_task_tool,
+    finish_task,
+)
 from .transfer import (
     ACCOUNTS,
     build_transfer_tool,
@@ -43,10 +49,14 @@ def build_fs_tools(workspace: Path | None = None) -> tuple[ToolDefinition, ...]:
 
 __all__ = [
     "ACCOUNTS",
+    "FINISH_TASK_PERMISSION",
+    "FINISH_TASK_TOOL_NAME",
+    "build_finish_task_tool",
     "build_fs_tools",
     "build_local_tools",
     "build_shell_tools",
     "build_transfer_tool",
+    "finish_task",
     "get_drink_preference",
     "get_user_location",
     "local_transfer",

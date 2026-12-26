@@ -7,7 +7,7 @@
 4. 首块前中止 / 首块前 LLMError：撤回孤儿 user 消息；
 5. 流中断（stop_reason="error" 终态）：部分文本落历史，本轮以 error 结束；
    非正常终态（error/length）不执行残留的 tool_calls；
-6. max_rounds 耗尽：每轮都有增量与收束。
+6. LoopGuard 轮次护栏叫停（stopped / MAX_TURNS_EXCEEDED）：每轮都有增量与收束。
 """
 
 from __future__ import annotations
@@ -19,12 +19,16 @@ from typing import Any
 import pytest
 
 from order_agent.agent import (
+    DEFAULT_SYSTEM_PROMPT,
     AgentEvent,
     AgentLoop,
+    AgentLoopOptions,
+    LoopGuard,
+    MaxRoundsGuard,
     MessageDiscarded,
     MessageEnd,
     MessageUpdate,
-    TurnResult,
+    RunOutcome,
 )
 from order_agent.llm.contracts import (
     ChatDelta,
@@ -153,12 +157,13 @@ def _context() -> ExecutionContext:
 
 def _agent(llm: Any, **kwargs: Any) -> AgentLoop:
     """装配一个挂本地工具的 AgentLoop。"""
+    kwargs.setdefault("system_prompt", DEFAULT_SYSTEM_PROMPT)
     return AgentLoop(
         llm,
         _local_snapshot(),
         _local_runtime(),
         _context(),
-        **kwargs,
+        options=AgentLoopOptions(**kwargs),
     )
 
 
@@ -204,14 +209,14 @@ def test_stream_emits_incremental_deltas_and_closes_round_once() -> None:
     agent = _agent(llm)
     recorder = _Recorder()
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         return await agent.run("你好", on_event=recorder)
 
     result = asyncio.run(scenario())
 
     assert recorder.texts == ["您", "好"]
     assert "".join(recorder.texts) == result.text == "您好"
-    assert result.stop_reason == "stop"
+    assert result.code == "NATURAL_STOP"
     assert recorder.rounds == 1
 
 
@@ -231,7 +236,7 @@ def test_run_without_events_still_returns_full_text() -> None:
     result = asyncio.run(agent.run("你好"))
 
     assert result.text == "您好"
-    assert result.stop_reason == "stop"
+    assert result.code == "NATURAL_STOP"
 
 
 def test_tool_round_streams_intermediate_text_then_final_reply() -> None:
@@ -263,7 +268,7 @@ def test_tool_round_streams_intermediate_text_then_final_reply() -> None:
     agent = _agent(llm)
     recorder = _Recorder()
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         return await agent.run("我在哪？", on_event=recorder)
 
     result = asyncio.run(scenario())
@@ -297,7 +302,7 @@ def test_abort_mid_stream_keeps_partial_text() -> None:
     agent = _agent(llm)
     recorder = _Recorder()
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         task = asyncio.ensure_future(agent.run("你好", on_event=recorder))
         await asyncio.wait_for(llm.started.wait(), timeout=1.0)
         assert agent.abort("ui") is True
@@ -305,7 +310,8 @@ def test_abort_mid_stream_keeps_partial_text() -> None:
 
     result = asyncio.run(scenario())
 
-    assert result.stop_reason == "aborted"
+    assert result.status == "aborted"
+    assert result.code == "ABORTED"
     assert result.abort_reason == "ui"
     assert result.text == "说到一半"
     assert recorder.texts == ["说到一半"]
@@ -326,7 +332,7 @@ def test_abort_before_first_delta_rolls_back_user_message() -> None:
     agent = _agent(llm)
     recorder = _Recorder()
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         task = asyncio.ensure_future(agent.run("你好", on_event=recorder))
         await asyncio.wait_for(llm.started.wait(), timeout=1.0)
         assert agent.abort("ui") is True
@@ -334,7 +340,8 @@ def test_abort_before_first_delta_rolls_back_user_message() -> None:
 
     result = asyncio.run(scenario())
 
-    assert result.stop_reason == "aborted"
+    assert result.status == "aborted"
+    assert result.code == "ABORTED"
     assert result.text == ""
     assert recorder.texts == []
     assert recorder.rounds == 1
@@ -347,7 +354,7 @@ def test_llm_error_before_first_delta_raises_and_rolls_back() -> None:
     agent = _agent(llm)
     recorder = _Recorder()
 
-    async def scenario() -> TurnResult:
+    async def scenario() -> RunOutcome:
         return await agent.run("你好", on_event=recorder)
 
     with pytest.raises(LLMError, match="凭证无效"):
@@ -379,7 +386,8 @@ def test_stream_error_terminal_keeps_partial_text_in_history() -> None:
 
     result = asyncio.run(agent.run("你好", on_event=recorder))
 
-    assert result.stop_reason == "error"
+    assert result.status == "failed"
+    assert result.code == "LLM_ERROR"
     assert result.text == "部分"
     assert recorder.texts == ["部分"]
     assert [m.get("role") for m in agent.messages] == [
@@ -390,11 +398,15 @@ def test_stream_error_terminal_keeps_partial_text_in_history() -> None:
     assert agent.messages[-1]["content"] == "部分"
 
 
-@pytest.mark.parametrize("stop_reason", ["length", "error"])
+@pytest.mark.parametrize(
+    ("stop_reason", "expected_code"),
+    [("length", "OUTPUT_TRUNCATED"), ("error", "LLM_ERROR")],
+)
 def test_abnormal_terminal_discards_tool_calls_without_executing(
     stop_reason: str,
+    expected_code: str,
 ) -> None:
-    """非正常终态（截断/断流）：不执行残留的 tool_calls，历史只留文本并报对应 stop_reason。"""
+    """非正常终态（截断/断流）：不执行残留的 tool_calls，历史只留文本并报对应结束码。"""
     llm = StreamLLM(
         [
             [
@@ -415,11 +427,12 @@ def test_abnormal_terminal_discards_tool_calls_without_executing(
             ]
         ]
     )
-    agent = _agent(llm, max_rounds=3)
+    agent = _agent(llm)
 
     result = asyncio.run(agent.run("查一下"))
 
-    assert result.stop_reason == stop_reason
+    assert result.status == "failed"
+    assert result.code == expected_code
     assert result.text == "说到一半"
     # 没有进入分发与下一轮：只请求了模型一次
     assert len(llm.requests) == 1
@@ -432,7 +445,7 @@ def test_abnormal_terminal_discards_tool_calls_without_executing(
 
 
 def test_max_rounds_streams_each_round_and_reports_max_rounds() -> None:
-    """耗尽 max_rounds：每轮增量都流出、每轮收束一次，结果报 max_rounds。"""
+    """耗尽 max_rounds：每轮增量都流出、每轮收束一次，护栏叫停报 MAX_TURNS_EXCEEDED。"""
     llm = StreamLLM(
         [
             [
@@ -467,12 +480,17 @@ def test_max_rounds_streams_each_round_and_reports_max_rounds() -> None:
             ],
         ]
     )
-    agent = _agent(llm, max_rounds=2)
+    guard = LoopGuard([MaxRoundsGuard(2)])
+    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
     recorder = _Recorder()
 
     result = asyncio.run(agent.run("查一下", on_event=recorder))
 
-    assert result.stop_reason == "max_rounds"
+    assert result.status == "stopped"
+    assert result.code == "MAX_TURNS_EXCEEDED"
+    assert result.completed is False
+    assert result.artifact is None
     assert result.text == ""
+    assert result.message == "任务未完成，已达到 2 轮上限"
     assert recorder.texts == ["查1", "查2"]
     assert recorder.rounds == 2
