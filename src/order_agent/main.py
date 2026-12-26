@@ -33,6 +33,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .agent.events import (
+    AgentEvent,
+    MessageDiscarded,
+    MessageEnd,
+    MessageUpdate,
+)
 from .agent.loop import AgentLoop
 from .agent.prompts import SYSTEM_PROMPT
 from .approvals import (
@@ -521,7 +527,13 @@ def _make_sigint_handler(
 
 
 class _StreamPrinter:
-    """流式输出的打印器：首段增量前补 ``助手> `` 前缀，轮次结束收行。"""
+    """事件流打印器：增量文本实时输出，assistant 消息收束时收行。
+
+    通过 ``agent.run(user_input, on_event=printer.on_event)`` 订阅事件：
+    - message_update：打印一段增量文本，行首时先补 ``助手> `` 前缀；
+    - message_end / message_discarded（仅 assistant）：一轮输出结束，
+      行未收则换行，下一轮重新打印前缀。
+    """
 
     __slots__ = ("_line_open", "_wrote_any")
 
@@ -534,7 +546,17 @@ class _StreamPrinter:
         """本轮是否已经打印过增量文本。"""
         return self._wrote_any
 
-    def on_text(self, delta: str) -> None:
+    def on_event(self, event: AgentEvent) -> None:
+        """事件订阅器：按事件类型驱动打印与收行。"""
+        if isinstance(event, MessageUpdate):
+            self._write(event.assistant_message_event.content)
+        elif (
+            isinstance(event, (MessageEnd, MessageDiscarded))
+            and event.message.get("role") == "assistant"
+        ):
+            self._close_line()
+
+    def _write(self, delta: str) -> None:
         """打印一段增量文本；行首时先补上助手前缀。"""
         if not self._line_open:
             print("助手> ", end="", flush=True)
@@ -542,8 +564,8 @@ class _StreamPrinter:
         print(delta, end="", flush=True)
         self._wrote_any = True
 
-    def on_round_end(self) -> None:
-        """一轮 LLM 输出结束：行未收则换行，下一轮重新打印前缀。"""
+    def _close_line(self) -> None:
+        """一轮 assistant 输出结束：行未收则换行（已收行时重复调用不出空行）。"""
         if self._line_open:
             print()
             self._line_open = False
@@ -596,8 +618,7 @@ async def _repl(agent: AgentLoop, prompting: _PromptState | None = None) -> None
             try:
                 result = await agent.run(
                     user_input,
-                    on_text=printer.on_text,
-                    on_round_end=printer.on_round_end,
+                    on_event=printer.on_event,
                 )
             except (EOFError, KeyboardInterrupt):
                 print()

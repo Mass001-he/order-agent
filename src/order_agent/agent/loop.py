@@ -17,7 +17,7 @@
 这类重调不占轮次额度也没有退避，靠指纹计数封顶。
 
 流式输出：每轮 LLM 调用走 ``LLMProvider.astream()``，增量文本经
-``run(on_text=...)`` 实时回调，每轮结束经 ``on_round_end=...`` 通知收行；
+``run(on_event=...)`` 以 message_update 事件实时流出（见 agent/events.py）；
 循环后续逻辑（工具轮、历史回填、中止收束）与非流式完全一致——
 终态 ``response`` 仍是完整 ChatResponse，工具调用从中解析。
 工具轮之前的中间轮若先吐文本再调工具，这些文本也会实时展示并写入历史。
@@ -40,6 +40,10 @@ UI 取消按钮 / Ctrl+C 信号处理器）触发。中止后：
 - ABORTED 不计入同参重调预算；
 - 本轮以 TurnResult(stop_reason="aborted") 结束，历史保持成对，下一轮可以继续。
 
+事件：每次 run() 通过 on_event 同步发射 AgentEvent 流（见 agent/events.py），
+覆盖 agent / turn / message / tool_execution 生命周期与审批/确认点，
+是调用方观测运行过程的唯一订阅入口。订阅器异常只记日志，不影响主循环。
+
 约束：本模块只依赖 llm.contracts 的 LLMProvider 协议，
 不直接依赖具体 provider，也不碰 MCP。
 """
@@ -48,6 +52,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -59,7 +64,9 @@ from ..llm.contracts import (
     ChatResponse,
     ChatStreamEnd,
     LLMProvider,
+    LLMStopReason,
     Message,
+    ToolCallRequest,
     to_assistant_message,
 )
 from ..llm.errors import LLMError
@@ -67,7 +74,26 @@ from ..llm.quota import LLMQuota
 from ..runtime.contracts import ExecutionContext, ToolCall, ToolError, ToolResultMessage
 from ..runtime.executor import ToolRuntime, make_aborted_result
 from ..runtime.registry import ToolDefinition, ToolSnapshot
+from .contracts import TurnResult, TurnStopReason
+from .events import (
+    AgentEnd,
+    AgentEvent,
+    AgentStart,
+    ApprovalRequested,
+    ApprovalResolved,
+    MessageDiscarded,
+    MessageEnd,
+    MessageStart,
+    MessageUpdate,
+    ToolCallInvalid,
+    ToolExecutionEnd,
+    ToolExecutionStart,
+    TurnEnd,
+    TurnStart,
+)
 from .tool_call_adapter import parse_tool_calls, to_provider_tool_message
+
+logger = logging.getLogger(__name__)
 
 # 审批凭证签发方：(调用, 工具) -> 是否放行
 Approver = Callable[[ToolCall, ToolDefinition], bool]
@@ -75,32 +101,9 @@ Approver = Callable[[ToolCall, ToolDefinition], bool]
 # 用户当场确认方：(调用, 工具) -> 是否确认
 Confirmer = Callable[[ToolCall, ToolDefinition], bool]
 
-# 一轮对话的结束原因（对齐 pi 的 stopReason 命名）：
-# - stop：正常得到模型最终回复（或模型没有回复文本的完成态）；
-# - length：模型输出达到 max_tokens 被截断（非正常完成）；
-# - error：上游异常结束（如 content_filter / 流中断，非正常完成）；
-# - aborted：外部 abort() 中止，可能带部分结果；
-# - max_rounds：耗尽最大轮次仍未得到最终回复。
-TurnStopReason = Literal["stop", "length", "error", "aborted", "max_rounds"]
-
 # LLM 正常终态：stop（正常结束）与 tool_use（要求调用工具）；
 # 其余非 aborted 终态（length / error）由完成契约按非正常结束处理。
 _NORMAL_LLM_STOP_REASONS = frozenset({"stop", "tool_use"})
-
-
-@dataclass(frozen=True)
-class TurnResult:
-    """一轮 run() 的结果。
-
-    Attributes:
-        text: 模型最终文本；中止/非正常结束时尽可能保留已产生的部分文本，无则空串。
-        stop_reason: 本轮结束原因（stop / length / error / aborted / max_rounds）。
-        abort_reason: 中止原因（如 ``"ctrl+c"`` / ``"user"``）；未中止时为 None。
-    """
-
-    text: str
-    stop_reason: TurnStopReason = "stop"
-    abort_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -114,10 +117,31 @@ class _RoundContext:
 
 @dataclass(frozen=True)
 class _ToolBatch:
-    """正常终态的模型响应中解析出的工具调用批次。"""
+    """正常终态的模型响应中解析出的工具调用批次。
+
+    带上已写入历史的 assistant 消息与 LLM 结束原因，供工具阶段结束后
+    统一发 turn_end（message / tool_results / stop_reason）。
+    """
 
     calls: tuple[ToolCall, ...]
     invalid: tuple[dict[str, Any], ...]
+    assistant_message: Message
+    stop_reason: LLMStopReason
+
+
+@dataclass(frozen=True)
+class _TurnOutcome:
+    """一轮推理的终态（不再分发工具，run() 直接返回）。
+
+    Attributes:
+        result: 本轮 run() 的返回值。
+        message: 本轮写入历史的 assistant 消息；未产出时为 None。
+        stop_reason: 本轮 LLM 结束原因（aborted / length / error / stop）。
+    """
+
+    result: TurnResult
+    message: Message | None
+    stop_reason: LLMStopReason
 
 
 # 助手的基础设定：角色、目标与行为准则
@@ -155,6 +179,98 @@ def _fingerprint(call: ToolCall) -> str:
     """
     payload = json.dumps(call.arguments, ensure_ascii=False, sort_keys=True, default=str)
     return f"{call.name}|{payload}"
+
+
+class _EventEmitter:
+    """同步事件发射器：把事件顺序分发给 on_event 订阅器。
+
+    约束：
+    - 所有事件都在事件循环线程内顺序发射；
+    - 订阅器抛异常只记日志，不让观测层把会话带崩。
+    """
+
+    __slots__ = ("_on_event",)
+
+    def __init__(self, on_event: Callable[[AgentEvent], None] | None) -> None:
+        self._on_event = on_event
+
+    def emit(self, event: AgentEvent) -> None:
+        """发射一条事件；未订阅时是空操作。"""
+        if self._on_event is not None:
+            self._safe_call(self._on_event, event)
+
+    @staticmethod
+    def _safe_call(callback: Callable[..., None], *args: Any) -> None:
+        """调用订阅器；异常只记日志，不影响主循环。"""
+        try:
+            callback(*args)
+        except Exception:
+            logger.exception(
+                "agent event listener failed: %s",
+                getattr(callback, "__qualname__", repr(callback)),
+            )
+
+
+class _AssistantStream:
+    """一轮 LLM 调用的 assistant 消息生命周期（message_start → update* → end/discard）。
+
+    生命周期只终结一次：正常/异常终态落定发 message_end，未写入历史
+    （流式中止且无部分文本、LLM 调用失败）发 message_discarded。
+    """
+
+    __slots__ = ("_emitter", "_text", "_closed")
+
+    def __init__(self, emitter: _EventEmitter) -> None:
+        self._emitter = emitter
+        self._text = ""
+        self._closed = False
+
+    @property
+    def text(self) -> str:
+        """已收到的增量文本（用于中止时保留部分结果）。"""
+        return self._text
+
+    def start(self) -> None:
+        """流式调用开始：发 assistant 占位消息的 message_start。"""
+        self._emitter.emit(
+            MessageStart(message={"role": "assistant", "content": ""})
+        )
+
+    def update(self, delta: ChatDelta) -> None:
+        """收到一段增量文本：累积并发射 message_update。"""
+        if self._closed:
+            return
+        self._text += delta.content
+        self._emitter.emit(
+            MessageUpdate(
+                message={"role": "assistant", "content": self._text},
+                assistant_message_event=delta,
+            )
+        )
+
+    def end(self, message: Message, response: ChatResponse | None = None) -> None:
+        """assistant 消息落定（写入历史或作为终态保留）：发射 message_end。"""
+        if not self._mark_closed():
+            return
+        self._emitter.emit(MessageEnd(message=dict(message), response=response))
+
+    def discard(self, reason: Literal["llm_error", "aborted", "no_content"]) -> None:
+        """assistant 消息未写入历史：发射 message_discarded。"""
+        if not self._mark_closed():
+            return
+        self._emitter.emit(
+            MessageDiscarded(
+                message={"role": "assistant", "content": self._text},
+                reason=reason,
+            )
+        )
+
+    def _mark_closed(self) -> bool:
+        """标记收束状态：只允许第一次收束生效，避免重复事件。"""
+        if self._closed:
+            return False
+        self._closed = True
+        return True
 
 
 class AgentLoop:
@@ -261,17 +377,25 @@ class AgentLoop:
         self,
         user_prompt: str,
         *,
-        on_text: Callable[[str], None] | None = None,
-        on_round_end: Callable[[], None] | None = None,
+        on_event: Callable[[AgentEvent], None] | None = None,
     ) -> TurnResult:
         """跑一轮带工具的对话，返回本轮结果。
 
         循环体按五个阶段组织：
         1. 组装当前 Context（最新快照 + 工具声明 + 带中止信号的执行上下文）；
-        2. 调用模型（流式，增量经 on_text 回调）；
+        2. 调用模型（流式，增量以 message_update 事件流出）；
         3. 分发 Tool Call（含审批/确认/预检/重试预算）；
         4. 写回 Tool Result（保持 tool_call 与回执一一配对）；
         5. 停止控制（最大轮数、重复动作预算、取消信号、完成契约）。
+
+        事件流：整个调用期间通过 ``on_event`` 同步发射 AgentEvent
+        （agent_start → turn_start → message_* / tool_execution_* →
+        turn_end → agent_end）。事件闭合保证：
+        - 每次 run() 恰好一对 agent_start / agent_end（异常路径也闭合）；
+        - 每个 turn_start 与 turn_end 成对；
+        - 每个解析成功的 ToolCall 恒有 tool_execution_start / end 成对；
+        - assistant 消息以 message_start 开始，以 message_end（落盘）或
+          message_discarded（未落盘）收束，且只收束一次。
 
         多轮对话时，历史消息保留在循环内部，下一轮自动带上；
         需要清空时调用 :meth:`reset`。通过 :meth:`abort` 可以主动中止本轮，
@@ -279,10 +403,8 @@ class AgentLoop:
 
         Args:
             user_prompt: 用户输入。
-            on_text: 每收到一段增量文本回调一次（同步，与 approver 同风格）；
-                为 None 时不展示增量，只返回最终结果。
-            on_round_end: 每轮 LLM 调用结束（正常/中止/异常）时回调一次，
-                供调用方收行（如打印换行）；为 None 时不回调。
+            on_event: 事件订阅器，同步回调；为 None 时不发射事件。
+                订阅器抛异常只记日志，不影响主循环。
 
         Returns:
             TurnResult：text 为模型最终文本（中止/非正常结束时尽可能保留部分文本），
@@ -292,64 +414,188 @@ class AgentLoop:
         Raises:
             LLMError: 模型调用失败（且不是本轮中止导致的），本轮 user 消息已撤回。
         """
-        user_message = self._open_turn(user_prompt)
+        emitter = _EventEmitter(on_event)
+        emitter.emit(AgentStart())
 
-        # 一次用户输入 = 一个轮次：轮次级配额清零（会话级保留）
-        if self._quota is not None:
-            self._quota.begin_turn()
+        user_message: Message | None = None
+        result: TurnResult | None = None
+        error_text: str | None = None
+        # 当前进行中的内部轮次编号（0 表示尚未进入 turn_start）
+        current_round = 0
+        # 当前是否有一个已发 turn_start 但尚未发 turn_end 的轮次
+        turn_open = False
+        # 当前轮正在流式输出的 assistant 消息（用于异常/中止路径收束）
+        current_stream: _AssistantStream | None = None
+        signal: AbortSignal | None = None
 
-        controller = AbortController(reason="user")
-        signal = controller.signal
-        self._active_controller = controller
+        def close_turn(
+            message: Message | None = None,
+            tool_results: Sequence[ToolResultMessage] = (),
+            *,
+            stop_reason: LLMStopReason | Literal["error"] | None = None,
+            error: str | None = None,
+        ) -> None:
+            """闭合当前轮次：发 turn_end 并复位标记，保证 turn_start/end 成对。"""
+            nonlocal turn_open
+            if not turn_open:
+                return
+            turn_open = False
+            emitter.emit(
+                TurnEnd(
+                    round_no=current_round,
+                    message=dict(message) if message is not None else None,
+                    tool_results=tuple(tool_results),
+                    stop_reason=stop_reason,
+                    error=error,
+                )
+            )
+
         try:
-            for _round_no in range(1, self._max_rounds + 1):
-                # 阶段 1：组装当前 Context
-                round_ctx = self._assemble_round(signal)
+            try:
+                user_message = self._open_turn(user_prompt, emitter)
 
-                # 阶段 2：调用模型
-                response = await self._call_model(
-                    round_ctx,
-                    signal,
-                    on_text=on_text,
-                    on_round_end=on_round_end,
-                )
+                # 一次用户输入 = 一个轮次：轮次级配额清零（会话级保留）
+                if self._quota is not None:
+                    self._quota.begin_turn()
 
-                # 阶段 5（LLM 响应侧）：中止优先；否则按完成契约判断结束还是继续
-                decision = self._decide_after_llm(response, signal, user_message)
-                if isinstance(decision, TurnResult):
-                    return decision
+                controller = AbortController(reason="user")
+                signal = controller.signal
+                self._active_controller = controller
 
-                # 阶段 3：分发 Tool Call
-                results = await self._dispatch_tool_calls(
-                    decision.calls, round_ctx.context
-                )
+                for round_no in range(1, self._max_rounds + 1):
+                    current_round = round_no
+                    emitter.emit(TurnStart(round_no=round_no))
+                    turn_open = True
 
-                # 阶段 4：写回 Tool Result
-                self._write_tool_results(decision.invalid, results)
+                    # 阶段 1：组装当前 Context
+                    round_ctx = self._assemble_round(signal)
 
-                # 阶段 5（工具阶段后）：中止已落成对回执，安全结束本轮
-                if signal.aborted:
-                    return self._aborted_after_tools(signal)
+                    # 阶段 2：调用模型（流式；增量经 message_update 事件流出）
+                    stream = _AssistantStream(emitter)
+                    current_stream = stream
+                    response = await self._call_model(round_ctx, signal, stream)
 
-            # 阶段 5（最大轮数）：耗尽轮次仍未得到最终回复
-            return TurnResult(text="", stop_reason="max_rounds")
-        except LLMError:
-            if signal.aborted:
-                # 中止导致在飞 LLM 调用失败（连接被断等）：按中止收束，
-                # 不把用户主动中止报成故障
-                return self._aborted_at_llm(user_message, "", signal)
-            # 本轮 user 消息没被回答，撤掉它：
-            # 留在历史里会变成孤儿消息，跟着下一轮一起发给模型。
-            self._discard(user_message)
-            raise
+                    # 阶段 5（LLM 响应侧）：中止优先；否则按完成契约判断结束还是继续
+                    decision = self._decide_after_llm(
+                        response,
+                        signal,
+                        user_message,
+                        emitter=emitter,
+                        stream=stream,
+                    )
+                    current_stream = None
+                    if isinstance(decision, _TurnOutcome):
+                        close_turn(decision.message, stop_reason=decision.stop_reason)
+                        result = decision.result
+                        return result
+
+                    # 阶段 3：分发 Tool Call
+                    results = await self._dispatch_tool_calls(
+                        decision.calls, round_ctx.context, emitter
+                    )
+
+                    # 阶段 4：写回 Tool Result
+                    self._write_tool_results(decision.invalid, results, emitter)
+
+                    # 阶段 5（工具阶段后）：中止已落成对回执，安全结束本轮
+                    if signal.aborted:
+                        result = self._aborted_after_tools(signal)
+                        close_turn(
+                            decision.assistant_message,
+                            results,
+                            stop_reason="aborted",
+                        )
+                        return result
+
+                    close_turn(
+                        decision.assistant_message,
+                        results,
+                        stop_reason=decision.stop_reason,
+                    )
+
+                # 阶段 5（最大轮数）：耗尽轮次仍未得到最终回复
+                result = TurnResult(text="", stop_reason="max_rounds")
+                return result
+            except LLMError as exc:
+                if signal is not None and signal.aborted and user_message is not None:
+                    # 中止导致在飞 LLM 调用失败（连接被断等）：按中止收束，
+                    # 不把用户主动中止报成故障
+                    stream = current_stream or _AssistantStream(emitter)
+                    outcome = self._aborted_at_llm(
+                        user_message,
+                        "",
+                        signal,
+                        response=None,
+                        emitter=emitter,
+                        stream=stream,
+                    )
+                    current_stream = None
+                    close_turn(outcome.message, stop_reason=outcome.stop_reason)
+                    result = outcome.result
+                    return result
+                # 本轮 user 消息没被回答，撤掉它：
+                # 留在历史里会变成孤儿消息，跟着下一轮一起发给模型。
+                if current_stream is not None:
+                    current_stream.discard("llm_error")
+                    current_stream = None
+                if user_message is not None:
+                    self._discard(user_message)
+                    emitter.emit(
+                        MessageDiscarded(
+                            message=dict(user_message), reason="llm_error"
+                        )
+                    )
+                error_text = str(exc)
+                close_turn(stop_reason="error", error=error_text)
+                raise
+            except asyncio.CancelledError:
+                # 外层任务被取消：收束在飞的 assistant 流与当前轮次后原样上抛
+                if current_stream is not None:
+                    current_stream.discard("aborted")
+                    current_stream = None
+                error_text = "cancelled"
+                close_turn(stop_reason="aborted")
+                raise
+            except Exception as exc:
+                # 其它未预期异常：收束在飞流与当前轮次，记录错误后原样上抛
+                if current_stream is not None:
+                    current_stream.discard("llm_error")
+                    current_stream = None
+                error_text = str(exc) or type(exc).__name__
+                close_turn(stop_reason="error", error=error_text)
+                raise
+            finally:
+                self._active_controller = None
         finally:
-            self._active_controller = None
+            # 无论正常返回、中止还是异常，都闭合一次 agent_end
+            snapshot_messages = tuple(dict(m) for m in self._messages)
+            if result is not None:
+                emitter.emit(
+                    AgentEnd(
+                        messages=snapshot_messages,
+                        text=result.text,
+                        stop_reason=result.stop_reason,
+                        abort_reason=result.abort_reason,
+                    )
+                )
+            else:
+                emitter.emit(
+                    AgentEnd(
+                        messages=snapshot_messages,
+                        stop_reason="error",
+                        error=error_text or "cancelled",
+                    )
+                )
 
-    def _open_turn(self, user_prompt: str) -> Message:
+    def _open_turn(self, user_prompt: str, emitter: _EventEmitter) -> Message:
         """准备新一轮对话的消息历史：首次注入 system 消息并追加 user 消息。
+
+        system 消息是会话初始化注入，不单独发 message 事件，
+        只出现在 agent_end.messages 快照里；user 消息发 message_start/end。
 
         Args:
             user_prompt: 用户输入。
+            emitter: 事件发射器。
 
         Returns:
             本轮追加的 user 消息对象（失败/中止时可据此撤回）。
@@ -363,6 +609,9 @@ class AgentLoop:
             )
         user_message: Message = {"role": "user", "content": user_prompt}
         self._messages.append(user_message)
+        # user 消息非流式：成对发 message_start / message_end
+        emitter.emit(MessageStart(message=dict(user_message)))
+        emitter.emit(MessageEnd(message=dict(user_message)))
         return user_message
 
     def _assemble_round(self, signal: AbortSignal) -> _RoundContext:
@@ -389,7 +638,10 @@ class AgentLoop:
         response: ChatResponse,
         signal: AbortSignal,
         user_message: Message,
-    ) -> TurnResult | _ToolBatch:
+        *,
+        emitter: _EventEmitter,
+        stream: _AssistantStream,
+    ) -> _TurnOutcome | _ToolBatch:
         """阶段 5（完成契约）：按 LLM 的 stop_reason 决定结束方式或继续。
 
         - 中止优先：信号触发或响应 stop_reason="aborted"，收束 partial 文本；
@@ -398,46 +650,112 @@ class AgentLoop:
         - 正常终态（stop / tool_use）：写回完整 assistant 消息；无工具调用
           即正常完成（stop），有工具调用则返回批次交给分发阶段继续下一轮。
 
+        三种出口都会收束本轮 assistant 流（message_end 或 message_discarded）。
+
         Args:
             response: 本轮模型的终态响应。
             signal: 本轮中止信号。
             user_message: 本轮 user 消息（中止且无部分文本时撤回用）。
+            emitter: 事件发射器。
+            stream: 本轮 assistant 消息的流式生命周期。
 
         Returns:
-            已结束本轮的 TurnResult，或继续执行工具调用的 _ToolBatch。
+            已结束本轮的 _TurnOutcome，或继续执行工具调用的 _ToolBatch。
         """
         # 中止优先：竞速中响应先完成但信号同时已触发时，
         # 仍按中止收束本轮，不继续跑工具
         if signal.aborted or response.stop_reason == "aborted":
             return self._aborted_at_llm(
-                user_message, response.content or "", signal
+                user_message,
+                response.content or stream.text or "",
+                signal,
+                response=response,
+                emitter=emitter,
+                stream=stream,
             )
 
         if response.stop_reason not in _NORMAL_LLM_STOP_REASONS:
             # 非正常终态：tool_calls 可能被截断或来自断流，不执行也不留在历史里
-            self._messages.append(
-                to_assistant_message(replace(response, tool_calls=()))
-            )
-            return TurnResult(
-                text=response.content or "",
+            committed = to_assistant_message(replace(response, tool_calls=()))
+            self._messages.append(committed)
+            stream.end(committed, response=response)
+            return _TurnOutcome(
+                result=TurnResult(
+                    text=response.content or "",
+                    stop_reason=response.stop_reason,
+                ),
+                message=committed,
                 stop_reason=response.stop_reason,
             )
 
-        self._messages.append(to_assistant_message(response))
+        assistant_message = to_assistant_message(response)
+        self._messages.append(assistant_message)
+        stream.end(assistant_message, response=response)
 
         calls, invalid = parse_tool_calls(response.tool_calls)
+        if invalid:
+            self._emit_invalid_tool_calls(response.tool_calls, invalid, emitter)
         if not calls and not invalid:
-            return TurnResult(
-                text=response.content or "模型没有返回文本回复。"
+            return _TurnOutcome(
+                result=TurnResult(
+                    text=response.content or "模型没有返回文本回复。"
+                ),
+                message=assistant_message,
+                stop_reason=response.stop_reason,
             )
-        return _ToolBatch(calls=tuple(calls), invalid=tuple(invalid))
+        return _ToolBatch(
+            calls=tuple(calls),
+            invalid=tuple(invalid),
+            assistant_message=assistant_message,
+            stop_reason=response.stop_reason,
+        )
+
+    def _emit_invalid_tool_calls(
+        self,
+        requests: Sequence[ToolCallRequest],
+        receipts: Sequence[dict[str, Any]],
+        emitter: _EventEmitter,
+    ) -> None:
+        """为参数解析失败的工具调用发射 tool_call_invalid 事件。
+
+        parse_tool_calls 产出的回执只带 tool_call_id 与错误 JSON；
+        这里按 id 从原始请求还原工具名，并解析出错误消息。
+
+        Args:
+            requests: 模型原始请求的工具调用列表。
+            receipts: 解析失败对应的 tool 回执消息列表。
+            emitter: 事件发射器。
+        """
+        tool_names = {request.id: request.name for request in requests}
+        for receipt in receipts:
+            tool_call_id = str(receipt.get("tool_call_id", ""))
+            message = ""
+            content = receipt.get("content")
+            if isinstance(content, str):
+                try:
+                    payload = json.loads(content)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    message = str(payload.get("message", ""))
+            emitter.emit(
+                ToolCallInvalid(
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_names.get(tool_call_id, ""),
+                    message=message,
+                )
+            )
 
     async def _dispatch_tool_calls(
         self,
         calls: Sequence[ToolCall],
         context: ExecutionContext,
+        emitter: _EventEmitter,
     ) -> list[ToolResultMessage]:
         """阶段 3：分发一批工具调用，返回对应的工具结果。
+
+        每笔调用先发 tool_execution_start，无论结果是成功、闸门拒绝、预算超限、
+        审批未过还是 ABORTED，都会发 tool_execution_end 与之成对。
 
         每笔调用先检查中止信号：已中止后不再启动新调用，直接补 ABORTED 回执，
         保证 assistant 的 tool_calls 与 tool 消息始终成对。
@@ -445,6 +763,7 @@ class AgentLoop:
         Args:
             calls: 解析成功的工具调用批次。
             context: 带本轮中止信号的执行上下文。
+            emitter: 事件发射器。
 
         Returns:
             与 calls 一一对应的工具结果列表。
@@ -452,31 +771,74 @@ class AgentLoop:
         results: list[ToolResultMessage] = []
         signal = context.signal
         for call in calls:
-            if signal is not None and signal.aborted:
-                # 中止后不再启动新工具，但必须补 ABORTED 回执：
-                # 否则 assistant tool_calls 缺回执，下一轮会被上游拒绝
-                results.append(
-                    make_aborted_result(call, signal.reason or "user")
+            emitter.emit(
+                ToolExecutionStart(
+                    tool_call_id=call.id,
+                    tool_name=call.name,
+                    args=dict(call.arguments),
                 )
-                continue
-            results.append(await self._invoke(call, context))
+            )
+            try:
+                if signal is not None and signal.aborted:
+                    # 中止后不再启动新工具，但必须补 ABORTED 回执：
+                    # 否则 assistant tool_calls 缺回执，下一轮会被上游拒绝
+                    result = make_aborted_result(call, signal.reason or "user")
+                else:
+                    result = await self._invoke(call, context, emitter)
+            except BaseException:
+                # 任务被取消等异常中断：补一条 ABORTED 收尾事件，
+                # 保持 tool_execution_start / end 成对，再把异常原样上抛
+                reason = (
+                    signal.reason
+                    if signal is not None and signal.reason
+                    else "cancelled"
+                )
+                fallback = make_aborted_result(call, reason)
+                emitter.emit(
+                    ToolExecutionEnd(
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        result=fallback,
+                        is_error=True,
+                    )
+                )
+                raise
+            emitter.emit(
+                ToolExecutionEnd(
+                    tool_call_id=call.id,
+                    tool_name=call.name,
+                    result=result,
+                    is_error=result.is_error,
+                )
+            )
+            results.append(result)
         return results
 
     def _write_tool_results(
         self,
         invalid: Sequence[dict[str, Any]],
         results: Sequence[ToolResultMessage],
+        emitter: _EventEmitter,
     ) -> None:
         """阶段 4：把工具结果写回历史，保持 tool_call 与回执成对。
+
+        每条 tool 消息写入历史时成对发 message_start / message_end。
 
         Args:
             invalid: 参数非法调用的回执消息（已是 provider 的 tool 消息形状）。
             results: 每次工具调用的执行结果。
+            emitter: 事件发射器。
         """
         # 参数非法的调用也要回一条 tool 消息，否则下一轮会因缺少回执被拒绝
-        self._messages.extend(invalid)
+        for receipt in invalid:
+            self._messages.append(receipt)
+            emitter.emit(MessageStart(message=dict(receipt)))
+            emitter.emit(MessageEnd(message=dict(receipt)))
         for result in results:
-            self._messages.append(to_provider_tool_message(result))
+            tool_message = to_provider_tool_message(result)
+            self._messages.append(tool_message)
+            emitter.emit(MessageStart(message=dict(tool_message)))
+            emitter.emit(MessageEnd(message=dict(tool_message)))
 
     def _aborted_after_tools(self, signal: AbortSignal) -> TurnResult:
         """阶段 5（工具阶段被中止）：所有 tool_call 已有回执，历史成对。"""
@@ -491,55 +853,84 @@ class AgentLoop:
         user_message: Message,
         partial: str,
         signal: AbortSignal,
-    ) -> TurnResult:
+        *,
+        response: ChatResponse | None,
+        emitter: _EventEmitter,
+        stream: _AssistantStream,
+    ) -> _TurnOutcome:
         """LLM 阶段被中止时的收束：保留 partial 文本或撤回孤儿 user 消息。
+
+        事件收束：
+        - 有 partial：assistant 消息写入历史并发 message_end；
+        - 无 partial：assistant 流发 message_discarded("aborted")，
+          被撤回的 user 消息也补发 message_discarded("aborted")。
 
         Args:
             user_message: 本轮 user 消息对象。
             partial: 已收到的部分文本；为空表示模型还没产出内容。
             signal: 本轮中止信号。
+            response: 中止时的终态响应（若流式调用已返回）。
+            emitter: 事件发射器。
+            stream: 本轮 assistant 消息的流式生命周期。
 
         Returns:
-            stop_reason="aborted" 的 TurnResult。
+            本轮结束结果（_TurnOutcome）。
         """
         if partial:
             # 有部分文本：作为 assistant 消息留下，user 与 assistant 成对
-            self._messages.append({"role": "assistant", "content": partial})
-        else:
-            # 模型还没回答：本轮 user 消息是孤儿，撤掉它
-            self._discard(user_message)
-        return TurnResult(
-            text=partial,
+            assistant_message: Message = {"role": "assistant", "content": partial}
+            self._messages.append(assistant_message)
+            stream.end(assistant_message, response=response)
+            return _TurnOutcome(
+                result=TurnResult(
+                    text=partial,
+                    stop_reason="aborted",
+                    abort_reason=signal.reason or "user",
+                ),
+                message=assistant_message,
+                stop_reason="aborted",
+            )
+        # 模型还没回答：本轮 user 消息是孤儿，撤掉它
+        stream.discard("aborted")
+        self._discard(user_message)
+        emitter.emit(
+            MessageDiscarded(message=dict(user_message), reason="aborted")
+        )
+        return _TurnOutcome(
+            result=TurnResult(
+                text="",
+                stop_reason="aborted",
+                abort_reason=signal.reason or "user",
+            ),
+            message=None,
             stop_reason="aborted",
-            abort_reason=signal.reason or "user",
         )
 
     async def _call_model(
         self,
         round_ctx: _RoundContext,
         signal: AbortSignal,
-        *,
-        on_text: Callable[[str], None] | None,
-        on_round_end: Callable[[], None] | None,
+        stream: _AssistantStream,
     ) -> ChatResponse:
-        """阶段 2：流式调用 LLM，并把增量文本实时回调给调用方。
+        """阶段 2：流式调用 LLM，并通过事件流实时发射增量文本。
 
         与工具执行同一套语义：LLM 调用以独立任务运行，与中止信号竞速；
         中止先到时取消在飞请求（宽限期内等它收尾），返回 stop_reason="aborted"
         的响应（content 为已收到的部分文本），由完成契约决定如何收束。
 
+        流式增量经 stream.update() 发 message_update 事件；
+        本方法不负责 assistant 流的终结（message_end / message_discarded
+        由 _decide_after_llm 或 run 的异常路径收束）。
+
         Args:
             round_ctx: 本轮组装好的上下文（提供工具声明）。
             signal: 本轮中止信号。
-            on_text: 每收到一段增量文本回调一次；为 None 时仅内部累积。
-            on_round_end: 本轮 LLM 调用结束（正常/中止/异常）时回调一次，
-                供 CLI 收行；为 None 时不回调。
+            stream: 本轮 assistant 消息的流式生命周期。
 
         Returns:
             终态响应；中止先到时返回带已收部分文本、stop_reason="aborted" 的响应。
             普通 LLMError 原样上抛（由 run 回滚孤儿消息）。
         """
-        received: list[str] = []
         final: ChatResponse | None = None
 
         async def consume() -> ChatResponse:
@@ -551,43 +942,40 @@ class AgentLoop:
                 signal=signal,
             ):
                 if isinstance(event, ChatDelta):
-                    received.append(event.content)
-                    if on_text is not None:
-                        on_text(event.content)
+                    # 增量交给 stream：累积文本并发射 message_update
+                    stream.update(event)
                 elif isinstance(event, ChatStreamEnd):
                     final = event.response
             return final or ChatResponse(
-                content="".join(received) or None,
+                content=stream.text or None,
                 model=self._model,
             )
 
+        # 进入流式调用：发 assistant 占位消息的 message_start
+        stream.start()
         call_task = asyncio.ensure_future(consume())
         signal_waiter = asyncio.ensure_future(signal.wait())
         try:
-            try:
-                done, _pending = await asyncio.wait(
-                    {call_task, signal_waiter},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            except asyncio.CancelledError:
-                signal_waiter.cancel()
-                await abort_task_and_wait(call_task, ABORT_GRACE_S)
-                raise
-            finally:
-                if not signal_waiter.done():
-                    signal_waiter.cancel()
-
-            if call_task in done and not signal.aborted:
-                return call_task.result()
-            await abort_task_and_wait(call_task, ABORT_GRACE_S)
-            return ChatResponse(
-                content="".join(received) or None,
-                model=self._model,
-                stop_reason="aborted",
+            done, _pending = await asyncio.wait(
+                {call_task, signal_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
             )
+        except asyncio.CancelledError:
+            signal_waiter.cancel()
+            await abort_task_and_wait(call_task, ABORT_GRACE_S)
+            raise
         finally:
-            if on_round_end is not None:
-                on_round_end()
+            if not signal_waiter.done():
+                signal_waiter.cancel()
+
+        if call_task in done and not signal.aborted:
+            return call_task.result()
+        await abort_task_and_wait(call_task, ABORT_GRACE_S)
+        return ChatResponse(
+            content=stream.text or None,
+            model=self._model,
+            stop_reason="aborted",
+        )
 
     def _discard(self, message: Message) -> None:
         """按对象身份从历史里撤掉一条消息。
@@ -620,12 +1008,17 @@ class AgentLoop:
         self,
         call: ToolCall,
         context: ExecutionContext,
+        emitter: _EventEmitter,
     ) -> ToolResultMessage:
         """执行一次工具调用；按策略取得审批凭证与用户确认。
+
+        审批/确认开始前发 approval_requested，有结果（granted / denied /
+        pending）后发 approval_resolved；两者嵌套在 tool_execution_start/end 之间。
 
         Args:
             call: 模型发出的工具调用。
             context: 带本轮中止信号的执行上下文。
+            emitter: 事件发射器。
 
         Returns:
             工具执行结果；未获放行时返回带 APPROVAL_REQUIRED 或
@@ -663,13 +1056,61 @@ class AgentLoop:
                         )
                     return rejection
             if need_approval or need_confirmation:
+                # 预检通过（或无预检）后才进入审批/确认交互：
+                # 先宣告请求，再等结果，并根据结果发 approval_resolved
+                channels: list[Literal["approval", "confirmation"]] = []
+                if need_approval:
+                    channels.append("approval")
+                if need_confirmation:
+                    channels.append("confirmation")
+                emitter.emit(
+                    ApprovalRequested(
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        args=dict(call.arguments),
+                        channels=tuple(channels),
+                        risk=tool.policy.risk,
+                        effect=tool.policy.effect,
+                    )
+                )
                 try:
                     granted = self._grant(call, tool, need_approval, need_confirmation)
                 except ApprovalPending:
+                    emitter.emit(
+                        ApprovalResolved(
+                            tool_call_id=call.id,
+                            tool_name=call.name,
+                            outcome="pending",
+                        )
+                    )
                     # 异步审批：请求已落库等待决定；不计入同参重调预算
                     return self._pending(call)
+                except BaseException:
+                    # 审批方抛异常等中断：按未放行收口事件后原样上抛
+                    emitter.emit(
+                        ApprovalResolved(
+                            tool_call_id=call.id,
+                            tool_name=call.name,
+                            outcome="denied",
+                        )
+                    )
+                    raise
                 if not granted:
+                    emitter.emit(
+                        ApprovalResolved(
+                            tool_call_id=call.id,
+                            tool_name=call.name,
+                            outcome="denied",
+                        )
+                    )
                     return self._denied(call, need_approval)
+                emitter.emit(
+                    ApprovalResolved(
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        outcome="granted",
+                    )
+                )
                 # 放行只对这一次调用生效
                 if need_approval:
                     context = replace(

@@ -8,7 +8,9 @@ from typing import Any
 import pytest
 
 from order_agent import main as main_module
+from order_agent.agent.events import MessageEnd, MessageUpdate
 from order_agent.agent.loop import TurnResult
+from order_agent.llm.contracts import ChatDelta
 
 
 def _make_input(answers: list[str]) -> Any:
@@ -106,7 +108,7 @@ def test_repl_reports_abort_and_keeps_session_alive(
 
 
 class StreamingStubAgent:
-    """按脚本调用流式回调的假 Agent。
+    """按脚本发射事件的假 Agent。
 
     每个脚本项对应一次 run()：(每轮 LLM 的增量片段列表, TurnResult)。
     """
@@ -119,18 +121,26 @@ class StreamingStubAgent:
         self,
         user_prompt: str,
         *,
-        on_text: Any = None,
-        on_round_end: Any = None,
+        on_event: Any = None,
     ) -> TurnResult:
-        """逐轮回调增量与收行，返回预定的 TurnResult。"""
+        """逐轮发射 message_update 与 assistant 的 message_end，返回预定的 TurnResult。"""
         self.prompts.append(user_prompt)
         rounds, result = self._script.pop(0)
         for deltas in rounds:
+            content = ""
             for delta in deltas:
-                if on_text is not None:
-                    on_text(delta)
-            if on_round_end is not None:
-                on_round_end()
+                content += delta
+                if on_event is not None:
+                    on_event(
+                        MessageUpdate(
+                            message={"role": "assistant", "content": content},
+                            assistant_message_event=ChatDelta(content=delta),
+                        )
+                    )
+            if on_event is not None:
+                on_event(
+                    MessageEnd(message={"role": "assistant", "content": content})
+                )
         return result
 
     def abort(self, reason: str = "user") -> bool:
@@ -218,16 +228,24 @@ def test_repl_max_rounds_message_starts_on_new_line(
 def test_stream_printer_prefixes_once_per_round(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """_StreamPrinter：行首补前缀、收行复位、重复收行不出空行。"""
+    """_StreamPrinter：message_update 增量打印、行首补前缀、assistant 收束收行。"""
     printer = main_module._StreamPrinter()
     assert printer.wrote_any is False
 
-    printer.on_text("第一")
-    printer.on_text("轮")
-    printer.on_round_end()
-    printer.on_text("第二轮")
-    printer.on_round_end()
-    printer.on_round_end()  # 已收行时重复调用不应输出空行
+    def update(delta: str) -> MessageUpdate:
+        """构造一条 assistant 增量事件。"""
+        return MessageUpdate(
+            message={"role": "assistant", "content": delta},
+            assistant_message_event=ChatDelta(content=delta),
+        )
+
+    printer.on_event(update("第一"))
+    printer.on_event(update("轮"))
+    printer.on_event(MessageEnd(message={"role": "assistant", "content": "第一轮"}))
+    printer.on_event(update("第二轮"))
+    printer.on_event(MessageEnd(message={"role": "assistant", "content": "第二轮"}))
+    # 已收行时重复收到 assistant 收束事件不应输出空行
+    printer.on_event(MessageEnd(message={"role": "assistant", "content": "第二轮"}))
 
     assert printer.wrote_any is True
     assert capsys.readouterr().out == "助手> 第一轮\n助手> 第二轮\n"

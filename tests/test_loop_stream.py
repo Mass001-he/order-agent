@@ -1,13 +1,13 @@
-"""AgentLoop 流式回调（on_text / on_round_end）的测试。
+"""AgentLoop 流式事件（on_event 的 message_* 事件）的测试。
 
 用可按脚本产出流式事件的假 LLM，覆盖：
-1. 增量文本按序回调、每轮结束回调一次 on_round_end；
+1. 增量文本按序发 message_update、每轮 assistant 流恰收束一次；
 2. 工具轮：中间文本先流出、工具执行、次轮文本再流出，历史与 to_assistant_message 同构；
 3. 流到一半中止：保留已收部分文本并写入历史；
 4. 首块前中止 / 首块前 LLMError：撤回孤儿 user 消息；
 5. 流中断（stop_reason="error" 终态）：部分文本落历史，本轮以 error 结束；
    非正常终态（error/length）不执行残留的 tool_calls；
-6. max_rounds 耗尽：每轮都有增量与收行。
+6. max_rounds 耗尽：每轮都有增量与收束。
 """
 
 from __future__ import annotations
@@ -18,7 +18,14 @@ from typing import Any
 
 import pytest
 
-from order_agent.agent.loop import AgentLoop, TurnResult
+from order_agent.agent import (
+    AgentEvent,
+    AgentLoop,
+    MessageDiscarded,
+    MessageEnd,
+    MessageUpdate,
+    TurnResult,
+)
 from order_agent.llm.contracts import (
     ChatDelta,
     ChatResponse,
@@ -158,8 +165,33 @@ def _agent(llm: Any, **kwargs: Any) -> AgentLoop:
 # ---------------------------------------------------------------- 用例
 
 
-def test_on_text_receives_incremental_deltas_and_round_end_fires_once() -> None:
-    """多段增量按序回调；每轮结束恰回调一次 on_round_end。"""
+class _Recorder:
+    """on_event 订阅器：记录事件流，并投影出增量文本与收束次数。
+
+    投影口径：
+    - texts：每条 message_update 的增量片段（assistant_message_event.content）；
+    - rounds：assistant 流收束一次（message_end 或 message_discarded）计一次。
+    """
+
+    def __init__(self) -> None:
+        self.events: list[AgentEvent] = []
+        self.texts: list[str] = []
+        self.rounds = 0
+
+    def __call__(self, event: AgentEvent) -> None:
+        """记录事件并更新投影计数。"""
+        self.events.append(event)
+        if isinstance(event, MessageUpdate):
+            self.texts.append(event.assistant_message_event.content)
+        elif (
+            isinstance(event, (MessageEnd, MessageDiscarded))
+            and event.message.get("role") == "assistant"
+        ):
+            self.rounds += 1
+
+
+def test_stream_emits_incremental_deltas_and_closes_round_once() -> None:
+    """多段增量按序发 message_update；每轮 assistant 流恰收束一次。"""
     llm = StreamLLM(
         [
             [
@@ -170,26 +202,21 @@ def test_on_text_receives_incremental_deltas_and_round_end_fires_once() -> None:
         ]
     )
     agent = _agent(llm)
-    texts: list[str] = []
-    rounds: list[int] = []
+    recorder = _Recorder()
 
     async def scenario() -> TurnResult:
-        return await agent.run(
-            "你好",
-            on_text=texts.append,
-            on_round_end=lambda: rounds.append(1),
-        )
+        return await agent.run("你好", on_event=recorder)
 
     result = asyncio.run(scenario())
 
-    assert texts == ["您", "好"]
-    assert "".join(texts) == result.text == "您好"
+    assert recorder.texts == ["您", "好"]
+    assert "".join(recorder.texts) == result.text == "您好"
     assert result.stop_reason == "stop"
-    assert rounds == [1]
+    assert recorder.rounds == 1
 
 
-def test_run_without_callbacks_still_returns_full_text() -> None:
-    """不传回调时（向后兼容）行为与非流式等价：返回最终完整文本。"""
+def test_run_without_events_still_returns_full_text() -> None:
+    """不订阅事件时行为与非流式等价：返回最终完整文本。"""
     llm = StreamLLM(
         [
             [
@@ -234,20 +261,15 @@ def test_tool_round_streams_intermediate_text_then_final_reply() -> None:
         ]
     )
     agent = _agent(llm)
-    texts: list[str] = []
-    rounds: list[int] = []
+    recorder = _Recorder()
 
     async def scenario() -> TurnResult:
-        return await agent.run(
-            "我在哪？",
-            on_text=texts.append,
-            on_round_end=lambda: rounds.append(1),
-        )
+        return await agent.run("我在哪？", on_event=recorder)
 
     result = asyncio.run(scenario())
 
-    assert texts == ["我先查一下", "你在", "朝阳门"]
-    assert rounds == [1, 1]
+    assert recorder.texts == ["我先查一下", "你在", "朝阳门"]
+    assert recorder.rounds == 2
     assert result.text == "你在朝阳门"
     assert len(llm.requests) == 2
 
@@ -273,17 +295,10 @@ def test_abort_mid_stream_keeps_partial_text() -> None:
     """流到一半中止：已收部分文本保留在本轮结果与历史中（assistant 消息）。"""
     llm = PartialHangingLLM()
     agent = _agent(llm)
-    texts: list[str] = []
-    rounds: list[int] = []
+    recorder = _Recorder()
 
     async def scenario() -> TurnResult:
-        task = asyncio.ensure_future(
-            agent.run(
-                "你好",
-                on_text=texts.append,
-                on_round_end=lambda: rounds.append(1),
-            )
-        )
+        task = asyncio.ensure_future(agent.run("你好", on_event=recorder))
         await asyncio.wait_for(llm.started.wait(), timeout=1.0)
         assert agent.abort("ui") is True
         return await asyncio.wait_for(task, timeout=2.0)
@@ -293,8 +308,9 @@ def test_abort_mid_stream_keeps_partial_text() -> None:
     assert result.stop_reason == "aborted"
     assert result.abort_reason == "ui"
     assert result.text == "说到一半"
-    assert texts == ["说到一半"]
-    assert rounds == [1]
+    assert recorder.texts == ["说到一半"]
+    assert recorder.rounds == 1
+    assert not any(isinstance(e, MessageDiscarded) for e in recorder.events)
     assert [m.get("role") for m in agent.messages] == [
         "system",
         "user",
@@ -308,17 +324,10 @@ def test_abort_before_first_delta_rolls_back_user_message() -> None:
     """首块增量前中止：没有部分文本，撤回孤儿 user 消息。"""
     llm = PartialHangingLLM(emit_before_hang=False)
     agent = _agent(llm)
-    texts: list[str] = []
-    rounds: list[int] = []
+    recorder = _Recorder()
 
     async def scenario() -> TurnResult:
-        task = asyncio.ensure_future(
-            agent.run(
-                "你好",
-                on_text=texts.append,
-                on_round_end=lambda: rounds.append(1),
-            )
-        )
+        task = asyncio.ensure_future(agent.run("你好", on_event=recorder))
         await asyncio.wait_for(llm.started.wait(), timeout=1.0)
         assert agent.abort("ui") is True
         return await asyncio.wait_for(task, timeout=2.0)
@@ -327,30 +336,25 @@ def test_abort_before_first_delta_rolls_back_user_message() -> None:
 
     assert result.stop_reason == "aborted"
     assert result.text == ""
-    assert texts == []
-    assert rounds == [1]
+    assert recorder.texts == []
+    assert recorder.rounds == 1
     assert [m.get("role") for m in agent.messages] == ["system"]
 
 
 def test_llm_error_before_first_delta_raises_and_rolls_back() -> None:
-    """首块前抛 LLMError：异常上抛、user 消息撤回、照样收行一次。"""
+    """首块前抛 LLMError：异常上抛、user 消息撤回、assistant 流照样收束一次。"""
     llm = StreamLLM([LLMError("凭证无效", kind=LLMErrorKind.AUTH)])
     agent = _agent(llm)
-    texts: list[str] = []
-    rounds: list[int] = []
+    recorder = _Recorder()
 
     async def scenario() -> TurnResult:
-        return await agent.run(
-            "你好",
-            on_text=texts.append,
-            on_round_end=lambda: rounds.append(1),
-        )
+        return await agent.run("你好", on_event=recorder)
 
     with pytest.raises(LLMError, match="凭证无效"):
         asyncio.run(scenario())
 
-    assert texts == []
-    assert rounds == [1]
+    assert recorder.texts == []
+    assert recorder.rounds == 1
     assert [m.get("role") for m in agent.messages] == ["system"]
 
 
@@ -371,13 +375,13 @@ def test_stream_error_terminal_keeps_partial_text_in_history() -> None:
         ]
     )
     agent = _agent(llm)
-    texts: list[str] = []
+    recorder = _Recorder()
 
-    result = asyncio.run(agent.run("你好", on_text=texts.append))
+    result = asyncio.run(agent.run("你好", on_event=recorder))
 
     assert result.stop_reason == "error"
     assert result.text == "部分"
-    assert texts == ["部分"]
+    assert recorder.texts == ["部分"]
     assert [m.get("role") for m in agent.messages] == [
         "system",
         "user",
@@ -428,7 +432,7 @@ def test_abnormal_terminal_discards_tool_calls_without_executing(
 
 
 def test_max_rounds_streams_each_round_and_reports_max_rounds() -> None:
-    """耗尽 max_rounds：每轮增量都流出、每轮收行一次，结果报 max_rounds。"""
+    """耗尽 max_rounds：每轮增量都流出、每轮收束一次，结果报 max_rounds。"""
     llm = StreamLLM(
         [
             [
@@ -464,18 +468,11 @@ def test_max_rounds_streams_each_round_and_reports_max_rounds() -> None:
         ]
     )
     agent = _agent(llm, max_rounds=2)
-    texts: list[str] = []
-    rounds: list[int] = []
+    recorder = _Recorder()
 
-    result = asyncio.run(
-        agent.run(
-            "查一下",
-            on_text=texts.append,
-            on_round_end=lambda: rounds.append(1),
-        )
-    )
+    result = asyncio.run(agent.run("查一下", on_event=recorder))
 
     assert result.stop_reason == "max_rounds"
     assert result.text == ""
-    assert texts == ["查1", "查2"]
-    assert rounds == [1, 1]
+    assert recorder.texts == ["查1", "查2"]
+    assert recorder.rounds == 2
