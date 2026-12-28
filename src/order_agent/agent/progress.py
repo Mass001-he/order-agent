@@ -30,7 +30,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..runtime.contracts import ToolCall, ToolResultMessage
+from ..runtime.contracts import ToolCall
+from ..runtime.results import ControlledToolResult
 from .contracts import CODE_NO_PROGRESS, GuardVerdict, TurnReport
 from .tool_dispatch import fingerprint
 
@@ -79,12 +80,12 @@ class TestResult:
     ok: bool | None = None
 
 
-# 文件观察提取器：(配对的调用, 工具结果) -> {观察键: 内容 digest}
-FileDigestExtractor = Callable[[ToolCall | None, ToolResultMessage], Mapping[str, str]]
+# 文件观察提取器：(配对的调用, 受控工具结果) -> {观察键: 内容 digest}
+FileDigestExtractor = Callable[[ToolCall | None, ControlledToolResult], Mapping[str, str]]
 
-# 测试结果提取器：(配对的调用, 工具结果) -> 测试摘要；识别不了返回 None
+# 测试结果提取器：(配对的调用, 受控工具结果) -> 测试摘要；识别不了返回 None
 TestResultExtractor = Callable[
-    [ToolCall | None, ToolResultMessage], TestResult | None
+    [ToolCall | None, ControlledToolResult], TestResult | None
 ]
 
 # 计划探针：从本轮快照提取计划游标（如当前步骤号 / 已完成步骤集合）；
@@ -132,6 +133,25 @@ def _parse_json_object(content: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _unwrap_controlled_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """从受控信封中取出业务负载（功能点：适配 v2 受控结果信封）。
+
+    受控结果 content 是统一信封 ``{"status", "data", "meta"}``（成功）或
+    ``{"status", "error", "meta"}``（失败）；进展观察只关心业务负载，
+    因此成功信封取 ``data``（非 dict 时返回空 dict），非信封形状原样返回。
+
+    Args:
+        payload: content 解析出的 JSON 对象。
+
+    Returns:
+        业务负载 dict（信封 data 非 dict 时为空 dict）。
+    """
+    if "status" in payload and "data" in payload:
+        data = payload.get("data")
+        return data if isinstance(data, dict) else {}
+    return payload
+
+
 def _strip_volatile(value: Any) -> Any:
     """递归剔除易变字段，让重复调用的结果摘要保持稳定。"""
     if isinstance(value, dict):
@@ -164,12 +184,21 @@ def _result_digest(tool_name: str, content: str) -> str:
     return f"{tool_name}:{_sha256(canonical)}"
 
 
-def _error_code(result: ToolResultMessage) -> str:
-    """失败结果的错误码：优先结构化 error.code，其次 content JSON 的 code。"""
+def _error_code(result: ControlledToolResult) -> str:
+    """失败结果的错误码（功能点：优先结构化 error，其次受控信封 error.code）。
+
+    优先级：结构化 ``result.error.code`` > 受控信封 ``payload["error"]["code"]``
+    > 旧形状 ``payload["code"]`` > 常量 "ERROR"。
+    """
     if result.error is not None and result.error.code:
         return result.error.code
     payload = _parse_json_object(result.content)
     if payload is not None:
+        envelope_error = payload.get("error")
+        if isinstance(envelope_error, dict):
+            code = envelope_error.get("code")
+            if isinstance(code, str) and code:
+                return code
         code = payload.get("code")
         if isinstance(code, str) and code:
             return code
@@ -178,7 +207,7 @@ def _error_code(result: ToolResultMessage) -> str:
 
 def extract_file_digests(
     call: ToolCall | None,
-    result: ToolResultMessage,
+    result: ControlledToolResult,
 ) -> Mapping[str, str]:
     """默认文件观察提取器：从含 {path, content} 的成功结果提炼内容 digest。
 
@@ -187,18 +216,22 @@ def extract_file_digests(
     误判成"文件内容变化"；只有同一请求再次读取时内容 digest 变了，
     才算文件发生了变化。装配自定义工具时可通过构造函数替换本提取器。
 
+    功能点：结果 content 可能是受控信封（status/data/meta），先解包
+    ``data`` 再取 path/content。
+
     Args:
         call: 与该结果配对的工具调用；配对不上时为 None（退化为按 path 观察）。
-        result: 工具结果。
+        result: 受控工具结果。
 
     Returns:
         {观察键: 内容 digest}；结果不含 path/content 或失败时为空。
     """
     if result.is_error:
         return {}
-    payload = _parse_json_object(result.content)
-    if payload is None:
+    parsed = _parse_json_object(result.content)
+    if parsed is None:
         return {}
+    payload = _unwrap_controlled_payload(parsed)
     path = payload.get("path")
     content = payload.get("content")
     if not isinstance(path, str) or not isinstance(content, str):
@@ -217,7 +250,7 @@ def _looks_like_test_command(call: ToolCall | None) -> bool:
 
 def extract_test_result(
     call: ToolCall | None,
-    result: ToolResultMessage,
+    result: ControlledToolResult,
 ) -> TestResult | None:
     """默认测试结果提取器。
 
@@ -227,18 +260,22 @@ def extract_test_result(
       输出里能解析到 passed / failed 计数时一并带上。
     识别不了返回 None：该结果按普通工具结果计入"可验证事实"。
 
+    功能点：结果 content 可能是受控信封（status/data/meta），先解包
+    ``data`` 再做结构识别。
+
     Args:
         call: 与该结果配对的工具调用（识别测试命令用）。
-        result: 工具结果。
+        result: 受控工具结果。
 
     Returns:
         测试摘要；不是测试结果时为 None。
     """
     if result.is_error:
         return None
-    payload = _parse_json_object(result.content)
-    if payload is None:
+    parsed = _parse_json_object(result.content)
+    if parsed is None:
         return None
+    payload = _unwrap_controlled_payload(parsed)
 
     # 结构化计数：顶层或 tests 子对象
     counts: tuple[int | None, int | None] | None = None

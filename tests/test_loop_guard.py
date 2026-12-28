@@ -54,10 +54,11 @@ from order_agent.llm.contracts import (
 from order_agent.runtime.contracts import (
     ExecutionContext,
     ToolCall,
-    ToolResultMessage,
+    ToolError,
 )
 from order_agent.runtime.executor import ToolRuntime
 from order_agent.runtime.registry import ToolRegistry, ToolSnapshot
+from order_agent.runtime.results import RawToolResult, invalid_arguments_result
 from order_agent.tools import FINISH_TASK_TOOL_NAME, build_local_tools
 
 # ---------------------------------------------------------------- 假 LLM
@@ -377,7 +378,8 @@ def test_invalid_finish_task_arguments_do_not_terminate() -> None:
         m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
     ]
     payload = json.loads(receipts[0]["content"])
-    assert payload["code"] == "INVALID_ARGUMENT"
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "INVALID_ARGUMENT"
 
 
 def test_finish_task_without_permission_does_not_terminate() -> None:
@@ -406,7 +408,8 @@ def test_finish_task_without_permission_does_not_terminate() -> None:
         m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
     ]
     payload = json.loads(receipts[0]["content"])
-    assert payload["code"] == "PERMISSION_DENIED"
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "PERMISSION_DENIED"
 
 
 def test_multiple_terminal_calls_take_the_last_declaration() -> None:
@@ -703,29 +706,59 @@ def _finish_call(
     return ToolCall(id=call_id, name=FINISH_TASK_TOOL_NAME, arguments=arguments)
 
 
-def _ok_result(
+def _result(
     call_id: str = "call-1",
     content: str | None = None,
     *,
     tool_name: str = FINISH_TASK_TOOL_NAME,
     is_error: bool = False,
-) -> ToolResultMessage:
-    """构造一个工具结果回执；默认是成功的 finish_task 出参。"""
-    if content is None:
-        content = json.dumps(
-            {"ok": True, "completed": True, "message": "完成", "artifact": None},
-            ensure_ascii=False,
+) -> RawToolResult:
+    """构造一个原始工具结果（功能点：detect_termination 控制面只读 RawToolResult）。
+
+    默认是成功的 finish_task 出参；content 为 JSON 对象且带 message 时按
+    executor 口径填充 terminal_message / terminal_artifact，非 JSON 或非对象
+    形状没有结构化完成声明（terminal_message=None）。
+    """
+    if is_error:
+        return RawToolResult(
+            tool_call_id=call_id,
+            tool_name=tool_name,
+            is_error=True,
+            error=ToolError(code="TOOL_FAILED", message="工具执行失败"),
         )
-    return ToolResultMessage(
+    if content is None:
+        payload: Any = {
+            "ok": True,
+            "completed": True,
+            "message": "完成",
+            "artifact": None,
+        }
+    else:
+        try:
+            payload = json.loads(content)
+        except (TypeError, ValueError):
+            payload = content
+    terminal_message: str | None = None
+    terminal_artifact: dict[str, Any] | None = None
+    if isinstance(payload, dict) and tool_name == FINISH_TASK_TOOL_NAME:
+        message = payload.get("message")
+        if isinstance(message, str):
+            terminal_message = message
+        artifact = payload.get("artifact")
+        if isinstance(artifact, dict):
+            terminal_artifact = artifact
+    return RawToolResult(
         tool_call_id=call_id,
         tool_name=tool_name,
-        content=content,
-        is_error=is_error,
+        is_error=False,
+        payload=payload,
+        terminal_message=terminal_message,
+        terminal_artifact=terminal_artifact,
     )
 
 
 FINISH_CALL = _finish_call("call-1", "已下单", {"order_id": "o-1"})
-FINISH_OK = _ok_result(
+FINISH_OK = _result(
     "call-1",
     json.dumps(
         {
@@ -740,7 +773,10 @@ FINISH_OK = _ok_result(
 LOCATION_CALL = ToolCall(
     id="call-1", name="local_get_user_location", arguments={}
 )
-INVALID_RECEIPT = {"role": "tool", "tool_call_id": "call-bad", "content": "{}"}
+# 功能点：非法参数回执为 RawToolResult（INVALID_ARGUMENT / retry_scope=new_args）
+INVALID_RECEIPT = invalid_arguments_result(
+    "call-bad", FINISH_TASK_TOOL_NAME, "工具参数不是合法 JSON 对象"
+)
 
 
 def test_detect_termination_accepts_successful_terminal_batch() -> None:
@@ -767,22 +803,22 @@ def test_detect_termination_accepts_successful_terminal_batch() -> None:
         pytest.param([FINISH_CALL], [], (), id="结果数量不一致"),
         pytest.param(
             [LOCATION_CALL],
-            [_ok_result("call-1", '{"city": "北京"}', tool_name="local_get_user_location")],
+            [_result("call-1", '{"city": "北京"}', tool_name="local_get_user_location")],
             (),
             id="非-terminal-工具",
         ),
         pytest.param(
-            [FINISH_CALL], [_ok_result("call-1", is_error=True)], (), id="工具执行失败"
+            [FINISH_CALL], [_result("call-1", is_error=True)], (), id="工具执行失败"
         ),
         pytest.param(
-            [FINISH_CALL], [_ok_result("call-1", "不是 JSON")], (), id="回执不是-JSON"
+            [FINISH_CALL], [_result("call-1", "不是 JSON")], (), id="回执不是-JSON"
         ),
         pytest.param(
-            [FINISH_CALL], [_ok_result("call-1", "[1, 2]")], (), id="回执不是-JSON-对象"
+            [FINISH_CALL], [_result("call-1", "[1, 2]")], (), id="回执不是-JSON-对象"
         ),
         pytest.param(
             [LOCATION_CALL, FINISH_CALL],
-            [_ok_result("call-1", '{"city": "北京"}', tool_name="local_get_user_location"), FINISH_OK],
+            [_result("call-1", '{"city": "北京"}', tool_name="local_get_user_location"), FINISH_OK],
             (),
             id="混入非-terminal-工具",
         ),
@@ -790,8 +826,8 @@ def test_detect_termination_accepts_successful_terminal_batch() -> None:
 )
 def test_detect_termination_rejects_non_terminating_batches(
     calls: list[ToolCall],
-    results: list[ToolResultMessage],
-    invalid: tuple[dict[str, Any], ...],
+    results: list[RawToolResult],
+    invalid: tuple[RawToolResult, ...],
 ) -> None:
     """任何一条不满足条件都不构成完成声明，返回 None 继续默认调度。"""
     assert (
@@ -809,14 +845,14 @@ def test_detect_termination_takes_last_terminal_declaration() -> None:
         _finish_call("c2", "第二次", {"step": 2}),
     ]
     results = [
-        _ok_result(
+        _result(
             "c1",
             json.dumps(
                 {"message": "第一次", "artifact": {"step": 1}},
                 ensure_ascii=False,
             ),
         ),
-        _ok_result(
+        _result(
             "c2",
             json.dumps(
                 {"message": "第二次", "artifact": {"step": 2}},
@@ -841,7 +877,7 @@ def test_detect_termination_ignores_non_object_artifact() -> None:
     termination = detect_termination(
         _local_snapshot(),
         [_finish_call()],
-        [_ok_result("call-1", content)],
+        [_result("call-1", content)],
     )
 
     assert termination is not None

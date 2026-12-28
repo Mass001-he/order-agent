@@ -290,7 +290,8 @@ def test_fs_tools_execute_through_toolchain_runtime(tmp_path: Path) -> None:
         )
     )
     assert ok.is_error is False
-    assert json.loads(ok.content)["content"] == "l1\nl2\nl3\n"
+    # 功能点：runtime.invoke 返回 RawToolResult，业务负载在 payload
+    assert ok.payload["content"] == "l1\nl2\nl3\n"
 
     escaped = asyncio.run(
         chain.runtime.invoke(

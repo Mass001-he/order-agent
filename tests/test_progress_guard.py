@@ -50,9 +50,9 @@ from order_agent.runtime.contracts import (
     ExecutionContext,
     ToolCall,
     ToolError,
-    ToolResultMessage,
 )
 from order_agent.runtime.executor import ToolRuntime
+from order_agent.runtime.results import ControlledToolResult
 from order_agent.runtime.registry import ToolRegistry, ToolSnapshot
 from order_agent.tools import build_local_tools
 
@@ -68,9 +68,19 @@ def _call(
     return ToolCall(id=call_id, name=name, arguments=arguments or {})
 
 
-def _ok(call_id: str, name: str, content: str) -> ToolResultMessage:
-    """构造一个成功的工具结果。"""
-    return ToolResultMessage(tool_call_id=call_id, tool_name=name, content=content)
+def _ok(call_id: str, name: str, content: str) -> ControlledToolResult:
+    """构造一个成功的受控工具结果（功能点：按 v2 受控信封包裹业务负载）。"""
+    try:
+        data: Any = json.loads(content)
+    except (TypeError, ValueError):
+        data = content
+    return ControlledToolResult(
+        tool_call_id=call_id,
+        tool_name=name,
+        content=json.dumps(
+            {"status": "ok", "data": data, "meta": {}}, ensure_ascii=False
+        ),
+    )
 
 
 def _err(
@@ -78,23 +88,33 @@ def _err(
     name: str,
     code: str,
     message: str = "失败了",
-) -> ToolResultMessage:
-    """构造一个失败的工具结果（带结构化 error.code）。"""
-    return ToolResultMessage(
+) -> ControlledToolResult:
+    """构造一个失败的受控工具结果（功能点：按 v2 失败信封携带 error/retry_scope）。"""
+    error = ToolError(code=code, message=message)
+    return ControlledToolResult(
         tool_call_id=call_id,
         tool_name=name,
         content=json.dumps(
-            {"code": code, "message": message}, ensure_ascii=False
+            {
+                "status": "error",
+                "error": {
+                    "code": code,
+                    "message": message,
+                    "retry_scope": error.retry_scope,
+                },
+                "meta": {},
+            },
+            ensure_ascii=False,
         ),
         is_error=True,
-        error=ToolError(code=code, message=message),
+        error=error,
     )
 
 
 def _report(
     round_no: int,
     calls: Sequence[ToolCall] = (),
-    results: Sequence[ToolResultMessage] = (),
+    results: Sequence[ControlledToolResult] = (),
 ) -> TurnReport:
     """构造一轮定稿的 TurnReport。"""
     return TurnReport(
@@ -110,7 +130,7 @@ def _fs_call(call_id: str, **extra: Any) -> ToolCall:
     return _call(call_id, "local_fs_read", {"path": "a.txt", **extra})
 
 
-def _fs_result(call_id: str, content_text: str) -> ToolResultMessage:
+def _fs_result(call_id: str, content_text: str) -> ControlledToolResult:
     """local_fs_read 形状的成功结果（path/content/truncated/total_lines）。"""
     return _ok(
         call_id,
@@ -211,7 +231,7 @@ def _pytest_result(
     exit_code: int,
     output: str,
     duration_ms: int = 10,
-) -> ToolResultMessage:
+) -> ControlledToolResult:
     """local_shell 形状的结果（带易变的 duration_ms）。"""
     return _ok(
         call_id,
@@ -294,7 +314,7 @@ def test_non_test_shell_output_counts_as_fact_with_volatile_fields_stripped() ->
     def ls_call(call_id: str) -> ToolCall:
         return _call(call_id, "local_shell", {"command": "ls"})
 
-    def ls_result(call_id: str, duration_ms: int) -> ToolResultMessage:
+    def ls_result(call_id: str, duration_ms: int) -> ControlledToolResult:
         return _ok(
             call_id,
             "local_shell",

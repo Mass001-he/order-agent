@@ -4,7 +4,7 @@
 - call_model：流式调用 LLM 并与中止信号竞速；
 - decide_after_llm：按响应 stop_reason 决定自然停 / 非正常终态 / 继续分发工具；
 - aborted_turn_exit：LLM 阶段中止时的收束（保留 partial 或撤回孤儿 user 消息）；
-- emit_invalid_tool_calls：参数解析失败的调用回执事件；
+- emit_invalid_tool_calls：参数解析失败调用（RawToolResult 回执）的事件；
 - discard_message：按对象身份从历史撤销一条消息。
 
 约束：不依赖 agent.loop，避免循环依赖。
@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -31,6 +30,7 @@ from ..llm.contracts import (
 )
 from ..runtime.contracts import ExecutionContext, ToolCall
 from ..runtime.registry import ToolSnapshot
+from ..runtime.results import RawToolResult
 from .assistant_stream import AssistantStream
 from .contracts import LoopResult, StopKind
 from .emitter import EventEmitter
@@ -60,7 +60,7 @@ class ToolBatch:
     """
 
     calls: tuple[ToolCall, ...]
-    invalid: tuple[dict[str, Any], ...]
+    invalid: tuple[RawToolResult, ...]
     assistant_message: Message
     stop_reason: LLMStopReason
 
@@ -98,35 +98,28 @@ def discard_message(messages: list[Message], message: Message) -> None:
 
 def emit_invalid_tool_calls(
     requests: Sequence[ToolCallRequest],
-    receipts: Sequence[dict[str, Any]],
+    receipts: Sequence[RawToolResult],
     emitter: EventEmitter,
 ) -> None:
     """为参数解析失败的工具调用发射 tool_call_invalid 事件。
 
-    parse_tool_calls 产出的回执只带 tool_call_id 与错误 JSON；
-    这里按 id 从原始请求还原工具名，并解析出错误消息。
+    功能点：参数解析失败现在产出 RawToolResult（INVALID_ARGUMENT），
+    事件直接从结构化结果里取 tool_call_id / 工具名 / 错误消息，
+    不再解析字符串 JSON（后续治理由 ResultGovernor 统一完成）。
 
     Args:
-        requests: 模型原始请求的工具调用列表。
-        receipts: 解析失败对应的 tool 回执消息列表。
+        requests: 模型原始请求的工具调用列表（兜底还原工具名）。
+        receipts: 解析失败对应的原始结果列表。
         emitter: 事件发射器。
     """
     tool_names = {request.id: request.name for request in requests}
     for receipt in receipts:
-        tool_call_id = str(receipt.get("tool_call_id", ""))
-        message = ""
-        content = receipt.get("content")
-        if isinstance(content, str):
-            try:
-                payload = json.loads(content)
-            except ValueError:
-                payload = None
-            if isinstance(payload, dict):
-                message = str(payload.get("message", ""))
+        message = receipt.error.message if receipt.error is not None else ""
         emitter.emit(
             ToolCallInvalid(
-                tool_call_id=tool_call_id,
-                tool_name=tool_names.get(tool_call_id, ""),
+                tool_call_id=receipt.tool_call_id,
+                tool_name=receipt.tool_name
+                or tool_names.get(receipt.tool_call_id, ""),
                 message=message,
             )
         )

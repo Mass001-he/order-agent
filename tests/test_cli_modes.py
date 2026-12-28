@@ -460,9 +460,11 @@ def test_enable_shell_prompts_once_and_persists_consumed_records(
         m for m in created[0].requests[1]["messages"] if m.get("role") == "tool"
     ]
     payload = json.loads(tool_messages[0]["content"])
-    assert payload["exit_code"] == 0
-    assert "hello-from-shell" in payload["output"]
-    assert payload["classification"] == "read"
+    # 功能点：模型看到的是受控信封（status/data/meta），业务负载在 data 里
+    assert payload["status"] == "ok"
+    assert payload["data"]["exit_code"] == 0
+    assert "hello-from-shell" in payload["data"]["output"]
+    assert payload["data"]["classification"] == "read"
 
     conn = sqlite3.connect(db_path)
     try:

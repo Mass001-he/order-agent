@@ -156,6 +156,30 @@ class Settings(BaseModel):
     # 留空则用项目根下的 var/approvals.db
     approval_db_path: str | None = None
 
+    # ---- 结果治理（功能点：Raw -> Controlled 统一关卡默认值）----
+    # 单条工具结果的字符预算默认上限（按工具可在 ToolPolicy 覆盖）
+    agent_result_max_chars: int = 8000
+    # 超限策略：truncate=截断打标记 / reject=拒收为可重试错误
+    agent_result_overflow: str = "truncate"
+    # 是否对工具结果做敏感信息脱敏
+    agent_redact_sensitive: bool = True
+    # 模型调用前 tool 消息 content 总字符预算；<=0 表示关闭上下文压缩
+    agent_context_budget_chars: int = 48000
+
+    # ---- 观测与审计（功能点：trace 观测 + 决策/执行双审计）----
+    # 是否开启内存 trace 落点（默认关闭，用 NoopTraceSink）
+    trace_enabled: bool = False
+    # 是否暂存治理前原文（带 TTL，默认关闭；开启后执行审计记录 raw_ref）
+    trace_raw_payload_enabled: bool = False
+    # 原文暂存 TTL（秒）
+    trace_raw_payload_ttl_s: float = 300.0
+    # 是否开启审计落库（默认开启；SQLite 开发用，生产建议 PostgreSQL）
+    audit_enabled: bool = True
+    # 审计库路径；留空用项目根下的 var/audit.db
+    audit_db_path: str | None = None
+    # 低风险决策写审计失败时是否降级告警继续；False=全部 fail-closed
+    audit_low_risk_degrade: bool = True
+
     # ---- 其他 ----
     default_lat: float = 39.9087
     default_lng: float = 116.3975

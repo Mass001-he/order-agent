@@ -206,10 +206,8 @@ def test_pre_aborted_call_skips_handler_and_credentials() -> None:
     assert result.error is not None
     assert result.error.code == "ABORTED"
     assert result.error.retry_scope == "never"
+    # 功能点：runtime.invoke 出口为 RawToolResult（无 content 字段）
     assert result.details == {"reason": "user"}
-    payload = json.loads(result.content)
-    assert payload["code"] == "ABORTED"
-    assert payload["retry_scope"] == "never"
     assert calls == []
 
 

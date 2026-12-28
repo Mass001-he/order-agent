@@ -217,9 +217,9 @@ def test_runtime_executes_shell_after_both_credentials(tmp_path: Path) -> None:
     assert allowed.is_error is False
     assert allowed.error is None
     assert len(ops.calls) == 1
-    payload = json.loads(allowed.content)
-    assert payload["exit_code"] == 3
-    assert payload["output"] == "boom"
+    # 功能点：runtime.invoke 返回 RawToolResult，业务负载在 payload
+    assert allowed.payload["exit_code"] == 3
+    assert allowed.payload["output"] == "boom"
 
 
 # ---------------------------------------------------------------- 工具链装配

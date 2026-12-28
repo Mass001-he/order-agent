@@ -37,6 +37,17 @@ LLM_ENV_KEYS = (
     "AGENT_TENANT_ID",
     "MCP_DISABLED_SERVERS",
     "APPROVAL_DB_PATH",
+    # 结果治理 / 观测 / 审计相关，避免本机配置污染测试
+    "AGENT_RESULT_MAX_CHARS",
+    "AGENT_RESULT_OVERFLOW",
+    "AGENT_REDACT_SENSITIVE",
+    "AGENT_CONTEXT_BUDGET_CHARS",
+    "TRACE_ENABLED",
+    "TRACE_RAW_PAYLOAD_ENABLED",
+    "TRACE_RAW_PAYLOAD_TTL_S",
+    "AUDIT_ENABLED",
+    "AUDIT_DB_PATH",
+    "AUDIT_LOW_RISK_DEGRADE",
 )
 
 
@@ -45,10 +56,11 @@ def isolated_llm_env(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> Iterator[None]:
-    """隔离本机 .env：清空 LLM 环境变量、重定向审批库并重置 Settings 缓存。"""
+    """隔离本机 .env：清空环境变量、重定向审批/审计库并重置 Settings 缓存。"""
     for key in LLM_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("APPROVAL_DB_PATH", str(tmp_path / "approvals.db"))
+    monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "audit.db"))
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

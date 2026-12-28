@@ -27,6 +27,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .approvals.store import ApprovalStore
+from .audit.decision import DecisionAuditor
+from .audit.execution import ExecutionAuditor
 from .mcp.config import ServerSpec, read_denied_tools, read_disabled_servers
 from .mcp.connection import Connector, connect_servers
 from .mcp.setup import DiscoveredServer, build_registry, normalize_tool_name
@@ -36,6 +38,7 @@ from .runtime.executor import ToolRuntime
 from .runtime.registry import ToolDefinition, ToolRegistry, ToolSnapshot
 from .tools import build_fs_tools, build_shell_tools
 from .tools.local import build_local_tools
+from .trace.contracts import TraceSink
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,11 @@ class ToolchainOptions:
         user_id: 会话用户标识。
         tenant_id: 会话租户标识。
         approval_store: 审批存储；传给运行时做闸门 6/7 的凭证原子消费。
+        decision_auditor: 决策审计器（功能点：runtime 闸门/审批决策同步落证）；
+            传给 ToolRuntime，为 None 时运行时用无 sink 的默认实例。
+        execution_auditor: 执行审计器（功能点：执行尝试生命周期只读落证）；
+            传给 ToolRuntime，为 None 时运行时用无 sink 的默认实例。
+        trace_sink: trace 落点（功能点：工具执行观测）；传给 ToolRuntime。
         trace_id: 会话追踪 ID；None 时自动生成。
         workspace: 新工具的工作区根目录（shell cwd 与只读文件沙箱）。
         env_path: .env 文件位置；用于运行时轮询禁用名单，
@@ -85,6 +93,9 @@ class ToolchainOptions:
     user_id: str = DEFAULT_USER_ID
     tenant_id: str = DEFAULT_TENANT_ID
     approval_store: ApprovalStore | None = None
+    decision_auditor: DecisionAuditor | None = None
+    execution_auditor: ExecutionAuditor | None = None
+    trace_sink: TraceSink | None = None
     trace_id: str | None = None
     workspace: Path | None = None
     env_path: Path | None = None
@@ -257,6 +268,9 @@ def build_toolchain(
     disabled_servers = opts.disabled_servers
     denied_tools = opts.denied_tools or frozenset()
     approval_store = opts.approval_store
+    decision_auditor = opts.decision_auditor
+    execution_auditor = opts.execution_auditor
+    trace_sink = opts.trace_sink
     trace_id = opts.trace_id
     workspace = opts.workspace
     user_id = opts.user_id
@@ -332,10 +346,15 @@ def build_toolchain(
     enabled = {name: True for name in final_routes}
 
     snapshot = registry.snapshot(final_routes, enabled)
+    # 功能点：工具运行时接收决策/执行双审计与 trace 落点，
+    # 与 AgentLoop 共用同一 trace_id 形成同一条追踪链
     runtime = ToolRuntime(
         enabled,
         healthy_dependencies=healthy,
         approval_store=approval_store,
+        decision_auditor=decision_auditor,
+        execution_auditor=execution_auditor,
+        trace=trace_sink,
     )
     context = ExecutionContext(
         user_id=user_id,

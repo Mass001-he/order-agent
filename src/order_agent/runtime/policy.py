@@ -37,6 +37,19 @@ Effect = Literal["read", "idempotent_write", "write", "commit", "unknown"]
 # 风险等级：决定审计侧重，并为审批门槛提供下限
 Risk = Literal["low", "medium", "high"]
 
+# 结果治理默认体积预算（字符）：全局默认 8000 字符，按工具可覆盖
+# （功能点：受控结果体积闸门，替代各工具/各来源各自为政的截断口径）
+DEFAULT_MAX_RESULT_CHARS = 8000
+
+# 单工具结果体积覆盖下限：再小就容不下受控信封本身
+MIN_RESULT_CHARS = 512
+
+# 结果超限策略：truncate=截断并打标记；reject=拒收为可重试错误
+ResultOverflow = Literal["truncate", "reject"]
+
+# 结果信任级别：trusted=本地可信；untrusted=外部数据（MCP / shell / 文件）
+ResultTrust = Literal["trusted", "untrusted"]
+
 # 可安全重放的副作用：纯读与覆盖写
 _EFFECT_IDEMPOTENT = frozenset({"read", "idempotent_write"})
 
@@ -90,6 +103,12 @@ class ToolPolicy:
             显式传值时以传入值为准，但非幂等工具仍然禁止 > 0。
         retry_backoff_s: 指数退避基数（秒）。
         dependencies: 前置依赖名，运行时闸门校验其健康状态。
+        max_result_chars: 结果体积上限覆盖（字符）；None 表示沿用全局默认。
+            显式传值必须 >= MIN_RESULT_CHARS（512）。
+        result_overflow: 结果超限策略覆盖（truncate / reject）；None 沿用全局。
+        redact_sensitive: 是否对结果做敏感信息脱敏；None 沿用全局开关。
+        redact_fields: 额外需要脱敏的字段名（在默认敏感字段集合之上追加）。
+        result_trust: 结果信任级别（trusted / untrusted）：外部数据固定 untrusted。
     """
 
     effect: Effect
@@ -102,6 +121,12 @@ class ToolPolicy:
     max_retries: int | None = None
     retry_backoff_s: float = 0.5
     dependencies: tuple[str, ...] = ()
+    # ---- 结果治理声明（功能点：按工具覆盖全局结果治理默认值）----
+    max_result_chars: int | None = None
+    result_overflow: ResultOverflow | None = None
+    redact_sensitive: bool | None = None
+    redact_fields: tuple[str, ...] = ()
+    result_trust: ResultTrust = "trusted"
 
     @property
     def idempotent(self) -> bool:
@@ -157,4 +182,21 @@ class ToolPolicy:
             raise ValueError(
                 f"effect={self.effect} 不可幂等，禁止自动重试"
                 f"（max_retries 必须为 0）"
+            )
+        # 结果治理声明校验（功能点：防止把体积上限配到连信封都放不下）
+        if (
+            self.max_result_chars is not None
+            and self.max_result_chars < MIN_RESULT_CHARS
+        ):
+            raise ValueError(
+                f"max_result_chars must be >= {MIN_RESULT_CHARS}, "
+                f"got {self.max_result_chars}"
+            )
+        if self.result_overflow is not None and self.result_overflow not in (
+            "truncate",
+            "reject",
+        ):
+            raise ValueError(
+                f"result_overflow must be 'truncate' or 'reject', "
+                f"got {self.result_overflow!r}"
             )

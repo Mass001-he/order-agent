@@ -11,8 +11,12 @@
    先判 is_error 会把业务错误误归成工具层错误）
 3. 远端自己标记的失败（is_error）
 4. 只保留 data
-5. 体积闸门
-6. 产出统一结构
+5. 产出统一结构
+
+注意（功能点：治理职责上收）：本模块**不做体积闸门**——结果体积预算、
+截断/拒收、脱敏与信任标记统一由 :class:`runtime.governor.ResultGovernor`
+在结果进入模型 Context 前完成（MCP 配置的 ``max_chars`` 通过
+ToolPolicy.max_result_chars 映射给治理关卡）。
 """
 
 from __future__ import annotations
@@ -133,15 +137,15 @@ def normalize_mcp_result(spec: ServerSpec, result: Any) -> dict[str, Any]:
     """把 MCP 调用结果归一化成统一结构。
 
     Args:
-        spec: 结果所属 Server 的配置，决定业务码口径与体积上限。
+        spec: 结果所属 Server 的配置，决定业务码口径（体积上限改由
+            结果治理关卡按 ToolPolicy.max_result_chars 统一处理）。
         result: MCP SDK 返回的调用结果。
 
     Returns:
         ``{"ok": True, "data": 业务数据}``。
 
     Raises:
-        ToolBusinessError: 业务码判定失败（业务层）、远端标记失败（工具层），
-            或结果体积超限（本地体积闸门）。
+        ToolBusinessError: 业务码判定失败（业务层）或远端标记失败（工具层）。
     """
     # 1) 取业务负载
     payload = _extract_payload(result)
@@ -153,10 +157,12 @@ def normalize_mcp_result(spec: ServerSpec, result: Any) -> dict[str, Any]:
         raise ToolBusinessError(error_code, message, retry_scope="never")
 
     # 3) 远端自己标记的失败（工具层）
+    # 功能点：错误文案取全文，不再按 max_chars 切片——体积截断统一由
+    # ResultGovernor（按 ToolPolicy.max_result_chars）完成，口径只有一处
     if bool(getattr(result, "is_error", False)):
         raise ToolBusinessError(
             "MCP_TOOL_ERROR",
-            _result_text(result)[: spec.max_chars],
+            _result_text(result),
             retry_scope="never",
         )
 
@@ -164,14 +170,5 @@ def normalize_mcp_result(spec: ServerSpec, result: Any) -> dict[str, Any]:
     if isinstance(payload, Mapping) and "data" in payload:
         payload = payload["data"]
 
-    # 5) 体积闸门
-    size = len(json.dumps(payload, ensure_ascii=False, default=str))
-    if size > spec.max_chars:
-        raise ToolBusinessError(
-            "RESULT_TOO_LARGE",
-            f"结果体积 {size} 字符超过上限 {spec.max_chars}，请缩小查询范围。",
-            retry_scope="new_args",
-        )
-
-    # 6) 统一结构
+    # 5) 统一结构（体积治理已上收 ResultGovernor，这里不再做本地闸门）
     return {"ok": True, "data": payload}

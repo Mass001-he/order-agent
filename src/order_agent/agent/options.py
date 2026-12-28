@@ -1,12 +1,15 @@
-"""AgentLoop 的可选装配项：把提示词、模型名、回调与护栏钩子收进一个对象。"""
+"""AgentLoop 的可选装配项：把提示词、模型名、回调、护栏钩子与观测组件收进一个对象。"""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ..audit.decision import DecisionAuditor
 from ..llm.quota import LLMQuota
+from ..runtime.governor import ResultGovernor
 from ..runtime.registry import ToolSnapshot
+from ..trace.contracts import TraceSink
 from .contracts import GuardVerdict, LoopResult, RunOutcome, TurnReport
 from .tool_dispatch import DEFAULT_CALL_RETRY_BUDGET, Approver, Confirmer
 
@@ -38,6 +41,13 @@ class AgentLoopOptions:
             映射为对外 RunOutcome。默认用严格模式映射 finalize_outcome；
             钩子抛异常按 fail-closed 返回 failed / GUARD_ERROR，
             并保留 result.text。
+        governor: 结果治理唯一关卡（功能点：Raw -> Controlled）；为 None 时
+            由 loop 用 decision_auditor / trace_sink 自动装配默认关卡。
+        decision_auditor: 决策审计器（功能点：判断点同步落证）；为 None 时
+            自动装配默认实例（无 sink，仅 trace）。
+        trace_sink: trace 落点（功能点：运行观测）；为 None 时用 NoopTraceSink。
+        context_budget_chars: 模型调用前 tool 消息 content 总字符预算；
+            None 或 <=0 表示不做上下文压缩（功能点：上下文预算控制）。
     """
 
     model: str | None = None
@@ -49,3 +59,8 @@ class AgentLoopOptions:
     snapshot_provider: Callable[[], ToolSnapshot] | None = None
     finish_turn: Callable[[TurnReport], GuardVerdict | None] | None = None
     finalize: Callable[[LoopResult], RunOutcome] | None = None
+    # ---- 结果治理 / 审计 / 观测 / 上下文预算（功能点：v2 治理链路装配项）----
+    governor: ResultGovernor | None = None
+    decision_auditor: DecisionAuditor | None = None
+    trace_sink: TraceSink | None = None
+    context_budget_chars: int | None = None

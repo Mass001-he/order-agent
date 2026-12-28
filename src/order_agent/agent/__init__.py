@@ -1,5 +1,6 @@
 """Agent 层：提示词、契约、护栏、工具调用适配、事件与主循环。"""
 
+from .context_budget import apply_context_budget
 from .contracts import (
     CODE_ABORTED,
     CODE_GUARD_ERROR,
@@ -99,6 +100,7 @@ __all__ = [
     "TurnEnd",
     "TurnReport",
     "TurnStart",
+    "apply_context_budget",
     "detect_termination",
     "finalize_outcome",
     "parse_tool_calls",

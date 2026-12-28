@@ -596,16 +596,17 @@ def test_invoke_success_updates_balances_after_credentials() -> None:
 
     assert result.is_error is False
     assert result.error is None
-    payload = json.loads(result.content)
-    assert payload == {
+    # 功能点：runtime.invoke 返回 RawToolResult，业务负载在 payload、策略元数据在顶层字段
+    assert result.payload == {
         "from_account": "ACC-A-123456",
         "to_account": "ACC-A-654321",
         "amount": 50000.0,
         "from_balance_after": 50000.0,
         "to_balance_after": 55000.0,
     }
-    assert result.details["effect"] == "commit"
-    assert result.details["risk"] == "high"
+    assert result.effect == "commit"
+    assert result.risk == "high"
+    assert result.details == {}
     assert ACCOUNTS[("tenant_a", "ACC-A-123456")].balance == 50000.0
     assert ACCOUNTS[("tenant_a", "ACC-A-654321")].balance == 55000.0
 
@@ -622,7 +623,7 @@ def test_invoke_allows_amount_above_80000_with_credentials() -> None:
     result = _invoke(runtime, snapshot, call, context)
 
     assert result.is_error is False
-    assert json.loads(result.content)["from_balance_after"] == 10000.0
+    assert result.payload["from_balance_after"] == 10000.0
 
 
 def test_handler_updates_balances_directly() -> None:
@@ -684,7 +685,9 @@ def test_agent_loop_preflight_skips_approval_on_precheck_failure() -> None:
     assert approvals == []
     assert confirmations == []
     payloads = _tool_payloads(llm, 1)
-    assert payloads[0]["code"] == "EXCEED_LIMIT"
+    # 功能点：工具回执是受控失败信封（status/error/meta）
+    assert payloads[0]["status"] == "error"
+    assert payloads[0]["error"]["code"] == "EXCEED_LIMIT"
     assert ACCOUNTS[("tenant_a", "ACC-A-123456")].balance == 100000.0
 
 
@@ -722,7 +725,8 @@ def test_agent_loop_preflight_passes_then_approves_and_executes() -> None:
     assert approvals == ["call-1"]
     assert confirmations == ["call-1"]
     payloads = _tool_payloads(llm, 1)
-    assert payloads[0]["from_balance_after"] == 50000.0
+    assert payloads[0]["status"] == "ok"
+    assert payloads[0]["data"]["from_balance_after"] == 50000.0
     assert ACCOUNTS[("tenant_a", "ACC-A-123456")].balance == 50000.0
     assert ACCOUNTS[("tenant_a", "ACC-A-654321")].balance == 55000.0
 
@@ -755,5 +759,6 @@ def test_agent_loop_preflight_failure_counts_toward_retry_budget() -> None:
     asyncio.run(agent.run("转 60000"))
 
     second = _tool_payloads(llm, 2)[-1]
-    assert second["code"] == "RETRY_BUDGET_EXCEEDED"
+    assert second["status"] == "error"
+    assert second["error"]["code"] == "RETRY_BUDGET_EXCEEDED"
     assert approvals == []

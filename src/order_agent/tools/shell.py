@@ -524,6 +524,8 @@ def build_shell_tools(
                 requires_confirmation=True,
                 timeout_s=TOOL_POLICY_TIMEOUT_S,
                 max_retries=0,
+                # 功能点：命令输出属不可信外部数据，结果信任级别固定 untrusted
+                result_trust="untrusted",
             ),
             source="local",
         ),

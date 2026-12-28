@@ -107,6 +107,8 @@ def build_fs_read_tool(scope: WorkspaceScope) -> ToolDefinition:
             risk="low",
             permission=FS_READ_PERMISSION,
             timeout_s=3.0,
+            # 功能点：文件内容属外部数据，结果信任级别固定 untrusted
+            result_trust="untrusted",
         ),
         source="local",
     )

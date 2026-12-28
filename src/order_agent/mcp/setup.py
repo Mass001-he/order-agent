@@ -19,7 +19,7 @@ from pydantic import ValidationError
 from pydantic_core import PydanticCustomError
 
 from ..runtime.contracts import McpToolOutput
-from ..runtime.policy import Effect, Risk, ToolPolicy
+from ..runtime.policy import MIN_RESULT_CHARS, Effect, Risk, ToolPolicy
 from ..runtime.registry import ToolDefinition, ToolRegistry
 from ..tools.local import LOCAL_DEPENDENCY
 from .config import ServerSpec
@@ -494,6 +494,8 @@ def build_registry(
             name = provider_tool_name(spec.prefix, remote_name)
             remote_policy = _policy_for(spec, remote_name)
 
+            # 功能点：MCP 为外部数据源——信任级别固定 untrusted；
+            # MCP 配置的 max_chars 映射为结果治理体积上限（不低于信封下限）
             policy = ToolPolicy(
                 effect=remote_policy.effect,
                 risk=remote_policy.risk,
@@ -502,6 +504,8 @@ def build_registry(
                 requires_confirmation=remote_policy.requires_confirmation,
                 timeout_s=MCP_TIMEOUT_S,
                 dependencies=(spec.dependency,),
+                max_result_chars=max(spec.max_chars, MIN_RESULT_CHARS),
+                result_trust="untrusted",
             )
 
             tool = ToolDefinition(

@@ -21,10 +21,10 @@ from order_agent.runtime.contracts import (
     ToolBusinessError,
     ToolCall,
     ToolError,
-    ToolResultMessage,
     ToolSchema,
     UserLocationOutput,
 )
+from order_agent.runtime.results import ControlledToolResult, RawToolResult
 
 
 def _context() -> ExecutionContext:
@@ -58,20 +58,10 @@ def test_strict_model_forbids_extra_fields() -> None:
         Sample(a=1, b=2)
 
 
-def test_tool_result_message_details_are_independent() -> None:
-    """details 默认值是每个实例独立的 dict，不是共享的可变对象。"""
-    first = ToolResultMessage(
-        tool_call_id="call-1",
-        tool_name="menu",
-        content="ok",
-        is_error=False,
-    )
-    second = ToolResultMessage(
-        tool_call_id="call-2",
-        tool_name="menu",
-        content="ok",
-        is_error=False,
-    )
+def test_raw_tool_result_details_are_independent() -> None:
+    """RawToolResult.details 默认值是每个实例独立的 dict，不是共享的可变对象。"""
+    first = RawToolResult(tool_call_id="call-1", tool_name="menu", payload="ok")
+    second = RawToolResult(tool_call_id="call-2", tool_name="menu", payload="ok")
 
     assert first.details == {}
     assert first.details is not second.details
@@ -165,20 +155,20 @@ def test_output_models_reject_extra_fields() -> None:
         )
 
 
-def test_tool_error_and_result_message() -> None:
-    """ToolError 与 ToolResultMessage 的字段与默认值。"""
+def test_tool_error_and_controlled_result() -> None:
+    """ToolError 与 ControlledToolResult 的字段与默认值。"""
     error = ToolError(code="E1", message="boom")
     assert error.retryable is False
 
-    message = ToolResultMessage(
+    result = ControlledToolResult(
         tool_call_id="call-1",
         tool_name="get_menu",
         content="失败",
         is_error=True,
         error=error,
     )
-    assert message.error is not None
-    assert message.error.code == "E1"
+    assert result.error is not None
+    assert result.error.code == "E1"
 
 
 def test_empty_input_schema() -> None:

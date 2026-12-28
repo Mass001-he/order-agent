@@ -37,12 +37,12 @@ from order_agent.runtime.contracts import (
     EmptyInput,
     ExecutionContext,
     ToolBusinessError,
-    ToolResultMessage,
     UserLocationOutput,
 )
 from order_agent.runtime.executor import ToolRuntime
 from order_agent.runtime.policy import ToolPolicy
 from order_agent.runtime.registry import ToolDefinition, ToolRegistry
+from order_agent.runtime.results import ControlledToolResult
 from order_agent.tools.local import build_local_tools, get_user_location
 
 
@@ -305,8 +305,10 @@ def test_tool_call_is_executed_and_fed_back() -> None:
     assert tool_messages[0]["tool_call_id"] == "call-1"
 
     payload = json.loads(tool_messages[0]["content"])
-    assert payload["city"] == "北京"
-    assert payload["area"] == "朝阳门"
+    # 功能点：模型 Context 里只出现受控信封（status/data/meta）
+    assert payload["status"] == "ok"
+    assert payload["data"]["city"] == "北京"
+    assert payload["data"]["area"] == "朝阳门"
 
     # assistant 的 tool_calls 也要原样回传
     assistant = [m for m in second_messages if m.get("role") == "assistant"]
@@ -334,9 +336,12 @@ def test_invalid_arguments_get_receipt_instead_of_raising() -> None:
     receipts = [m for m in second_messages if m.get("role") == "tool"]
     assert len(receipts) == 1
     assert receipts[0]["tool_call_id"] == "call-2"
-    assert json.loads(receipts[0]["content"]) == {
+    payload = json.loads(receipts[0]["content"])
+    assert payload["status"] == "error"
+    assert payload["error"] == {
         "code": "INVALID_ARGUMENT",
         "message": "工具参数不是合法 JSON 对象",
+        "retry_scope": "new_args",
     }
 
 
@@ -355,13 +360,16 @@ def test_parse_tool_calls_splits_valid_and_invalid() -> None:
         ("c3", "c", {}),
     ]
     assert len(invalid) == 1
-    assert invalid[0]["role"] == "tool"
-    assert invalid[0]["tool_call_id"] == "c2"
+    # 功能点：参数非法回执为 RawToolResult（后续再经 ResultGovernor 治理）
+    assert invalid[0].tool_call_id == "c2"
+    assert invalid[0].is_error is True
+    assert invalid[0].error is not None
+    assert invalid[0].error.code == "INVALID_ARGUMENT"
 
 
 def test_to_provider_tool_message() -> None:
     """工具结果转成 provider 的 tool 消息。"""
-    result = ToolResultMessage(
+    result = ControlledToolResult(
         tool_call_id="call-1",
         tool_name="local_get_user_location",
         content='{"city": "北京"}',
@@ -481,7 +489,8 @@ def test_high_risk_tool_is_denied_without_approver() -> None:
     ]
     assert len(tool_messages) == 1
     payload = json.loads(tool_messages[0]["content"])
-    assert payload["code"] == "APPROVAL_REQUIRED"
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "APPROVAL_REQUIRED"
 
 
 def test_high_risk_tool_executes_after_approval() -> None:
@@ -514,7 +523,8 @@ def test_high_risk_tool_executes_after_approval() -> None:
         m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
     ]
     payload = json.loads(tool_messages[0]["content"])
-    assert payload["city"] == "北京"
+    assert payload["status"] == "ok"
+    assert payload["data"]["city"] == "北京"
 
 
 def test_high_risk_tool_denied_when_approver_refuses() -> None:
@@ -539,7 +549,8 @@ def test_high_risk_tool_denied_when_approver_refuses() -> None:
         m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
     ]
     payload = json.loads(tool_messages[0]["content"])
-    assert payload["code"] == "APPROVAL_REQUIRED"
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "APPROVAL_REQUIRED"
 
 
 def test_irreversible_tool_is_denied_without_confirmer() -> None:
@@ -564,7 +575,8 @@ def test_irreversible_tool_is_denied_without_confirmer() -> None:
         m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
     ]
     payload = json.loads(tool_messages[0]["content"])
-    assert payload["code"] == "APPROVAL_REQUIRED"
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "APPROVAL_REQUIRED"
 
 
 def test_irreversible_tool_executes_after_confirmation() -> None:
@@ -597,7 +609,8 @@ def test_irreversible_tool_executes_after_confirmation() -> None:
         m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
     ]
     payload = json.loads(tool_messages[0]["content"])
-    assert payload["city"] == "北京"
+    assert payload["status"] == "ok"
+    assert payload["data"]["city"] == "北京"
 
 
 def test_irreversible_tool_denied_when_confirmer_refuses() -> None:
@@ -622,7 +635,8 @@ def test_irreversible_tool_denied_when_confirmer_refuses() -> None:
         m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
     ]
     payload = json.loads(tool_messages[0]["content"])
-    assert payload["code"] == "APPROVAL_REQUIRED"
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "APPROVAL_REQUIRED"
 
 
 # ------------------------------------------------------- LLM 失败回滚孤儿消息
@@ -706,7 +720,8 @@ def test_same_call_retry_budget_is_capped() -> None:
         if m.get("role") == "tool" and m.get("tool_call_id") == "c3"
     ]
     payload = json.loads(receipts[0]["content"])
-    assert payload["code"] == "RETRY_BUDGET_EXCEEDED"
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "RETRY_BUDGET_EXCEEDED"
 
 
 def test_different_arguments_get_a_separate_budget() -> None:

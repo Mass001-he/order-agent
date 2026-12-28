@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -18,7 +17,6 @@ from order_agent.runtime.contracts import (
     McpToolOutput,
     StrictModel,
     ToolCall,
-    ToolResultMessage,
 )
 from order_agent.runtime.executor import ToolRuntime
 from order_agent.runtime.policy import ToolPolicy
@@ -27,6 +25,7 @@ from order_agent.runtime.registry import (
     ToolRegistry,
     ToolSnapshot,
 )
+from order_agent.runtime.results import RawToolResult
 
 
 class MenuQuery(StrictModel):
@@ -115,27 +114,22 @@ def _invoke(
     snapshot: ToolSnapshot,
     call: ToolCall,
     context: ExecutionContext,
-) -> ToolResultMessage:
+) -> RawToolResult:
     """跑一次 invoke（同步测试里用 asyncio.run 驱动协程）。"""
     return asyncio.run(runtime.invoke(snapshot, call, context))
 
 
 def _assert_error(
-    result: ToolResultMessage,
+    result: RawToolResult,
     code: str,
     retry_scope: str = "never",
 ) -> None:
-    """断言错误结果的 code / retry_scope / content。"""
+    """断言错误原始结果的 code / retry_scope / retryable（功能点：原始结果形态）。"""
     assert result.is_error is True
     assert result.error is not None
     assert result.error.code == code
     assert result.error.retry_scope == retry_scope
     assert result.error.retryable is (retry_scope != "never")
-    assert json.loads(result.content) == {
-        "code": code,
-        "message": result.error.message,
-        "retry_scope": retry_scope,
-    }
 
 
 def test_gate1_tool_not_found() -> None:
@@ -241,7 +235,7 @@ def test_gate6_approved_passes_gate() -> None:
 
     assert result.is_error is False
     assert result.error is None
-    assert json.loads(result.content) == {"ok": True, "data": None}
+    assert result.payload == {"ok": True, "data": None}
 
 
 def test_gate6_write_tool_needs_approval() -> None:
@@ -312,7 +306,7 @@ def test_gate8_healthy_dependency_passes_gate() -> None:
 
     assert result.is_error is False
     assert result.error is None
-    assert json.loads(result.content) == {"ok": True, "data": None}
+    assert result.payload == {"ok": True, "data": None}
 
 
 def test_enabled_disabled_after_snapshot_is_still_blocked() -> None:

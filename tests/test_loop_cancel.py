@@ -274,8 +274,10 @@ def test_abort_interrupts_tool_and_fills_aborted_receipts() -> None:
     assert [r["tool_call_id"] for r in receipts] == ["c1", "c2"]
     for receipt in receipts:
         payload = json.loads(receipt["content"])
-        assert payload["code"] == "ABORTED"
-        assert payload["retry_scope"] == "never"
+        # 功能点：回执是受控失败信封（error.code / error.retry_scope）
+        assert payload["status"] == "error"
+        assert payload["error"]["code"] == "ABORTED"
+        assert payload["error"]["retry_scope"] == "never"
 
 
 def test_next_turn_continues_after_abort_with_paired_history() -> None:
@@ -364,7 +366,9 @@ def test_aborted_result_does_not_consume_retry_budget() -> None:
         if m.get("role") == "tool" and m.get("tool_call_id") == "c3"
     ]
     payload = json.loads(receipts[0]["content"])
-    assert payload == {"ok": True, "data": None}
+    # 功能点：成功回执是受控信封，业务负载原样在 data 中
+    assert payload["status"] == "ok"
+    assert payload["data"] == {"ok": True, "data": None}
 
 
 def test_abort_while_waiting_llm_rolls_back_user_message() -> None:
@@ -458,7 +462,8 @@ def test_abort_from_approver_skips_handler() -> None:
     roles = [m.get("role") for m in agent.messages]
     assert roles == ["system", "user", "assistant", "tool"]
     payload = json.loads(agent.messages[-1]["content"])
-    assert payload["code"] == "ABORTED"
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "ABORTED"
 
 
 def test_abort_is_thread_safe_and_idle_returns_false() -> None:

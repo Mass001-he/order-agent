@@ -23,7 +23,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..llm.contracts import Message
-from ..runtime.contracts import ToolCall, ToolResultMessage
+from ..runtime.contracts import ToolCall
+from ..runtime.results import ControlledToolResult
 
 # 对外运行状态：
 # - completed：本轮正常收束（自然停或显式完成都算；是否业务完成看 completed 字段）；
@@ -93,14 +94,15 @@ class TurnReport:
         will_continue: 默认调度是否会继续下一轮（预留给未来 steering/followUp）。
         tool_calls: 本轮解析成功的工具调用批次（与 tool_results 按 tool_call_id 配对）。
         assistant_message: 本轮写入历史的 assistant 消息。
-        tool_results: 本轮整批工具结果（与 assistant tool_calls 一一对应）。
+        tool_results: 本轮整批受控工具结果（ControlledToolResult，与 assistant
+            tool_calls 一一对应；已由 ResultGovernor 治理，模型可见口径）。
     """
 
     round_no: int
     will_continue: bool
     tool_calls: tuple[ToolCall, ...]
     assistant_message: Message | None = None
-    tool_results: tuple[ToolResultMessage, ...] = ()
+    tool_results: tuple[ControlledToolResult, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

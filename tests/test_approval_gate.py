@@ -242,8 +242,8 @@ def test_runtime_store_mode_requires_both_channels(store: Any, tmp_path: Path) -
     allowed = asyncio.run(env.runtime.invoke(env.snapshot, call, env.context))
     assert allowed.is_error is False
     assert env.ops.calls == ["echo a"]
-    payload = json.loads(allowed.content)
-    assert payload["output"] == "ran:echo a"
+    # 功能点：runtime.invoke 出口是 RawToolResult（payload 为原始业务负载）
+    assert allowed.payload["output"] == "ran:echo a"
 
 
 def test_runtime_store_mode_blocks_replay(store: Any, tmp_path: Path) -> None:
@@ -691,8 +691,9 @@ def test_loop_returns_approval_pending_and_executes_after_decision(
         m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
     ]
     payload = json.loads(tool_messages[0]["content"])
-    assert payload["code"] == "APPROVAL_PENDING"
-    assert payload["retry_scope"] == "after_recovery"
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "APPROVAL_PENDING"
+    assert payload["error"]["retry_scope"] == "after_recovery"
 
     # 外部审批方批准两条 pending 记录
     for record in pending:
@@ -709,8 +710,9 @@ def test_loop_returns_approval_pending_and_executes_after_decision(
         if m.get("role") == "tool" and m.get("tool_call_id") == "call-2"
     ]
     payload = json.loads(executed[0]["content"])
-    assert payload["exit_code"] == 0
-    assert payload["output"] == "ran:echo async"
+    assert payload["status"] == "ok"
+    assert payload["data"]["exit_code"] == 0
+    assert payload["data"]["output"] == "ran:echo async"
 
 
 def test_approval_pending_does_not_consume_retry_budget(tmp_path: Path) -> None:
@@ -749,7 +751,7 @@ def test_approval_pending_does_not_consume_retry_budget(tmp_path: Path) -> None:
     receipts = [
         m for m in llm.requests[2]["messages"] if m.get("role") == "tool"
     ]
-    codes = [json.loads(m["content"])["code"] for m in receipts]
+    codes = [json.loads(m["content"])["error"]["code"] for m in receipts]
     assert codes == ["APPROVAL_PENDING", "APPROVAL_PENDING"]
 
 
@@ -779,7 +781,9 @@ def test_dual_channel_different_gates_must_both_approve(tmp_path: Path) -> None:
     tool_messages = [
         m for m in llm.requests[1]["messages"] if m.get("role") == "tool"
     ]
-    assert json.loads(tool_messages[0]["content"])["code"] == "APPROVAL_REQUIRED"
+    payload = json.loads(tool_messages[0]["content"])
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "APPROVAL_REQUIRED"
 
 
 def test_same_gate_object_is_prompted_once(tmp_path: Path) -> None:

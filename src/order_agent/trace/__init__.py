@@ -1,0 +1,41 @@
+"""Trace 模块：观测面（span 摘要 + 可插拔落点 + 受限原文暂存）。"""
+
+from .contracts import (
+    SPAN_AGENT_RUN,
+    SPAN_CONTEXT_COMPACTION,
+    SPAN_CONTEXT_WRITE,
+    SPAN_DECISION,
+    SPAN_EXECUTION_ATTEMPT,
+    SPAN_MODEL_CALL,
+    SPAN_RESULT_GOVERNANCE,
+    SPAN_TERMINATION,
+    SPAN_TOOL_DISPATCH,
+    SPAN_TURN,
+    InMemoryRawPayloadStore,
+    InMemoryTraceSink,
+    NoopTraceSink,
+    RawPayloadStore,
+    SpanStatus,
+    TraceSink,
+    TraceSpan,
+)
+
+__all__ = [
+    "SPAN_AGENT_RUN",
+    "SPAN_CONTEXT_COMPACTION",
+    "SPAN_CONTEXT_WRITE",
+    "SPAN_DECISION",
+    "SPAN_EXECUTION_ATTEMPT",
+    "SPAN_MODEL_CALL",
+    "SPAN_RESULT_GOVERNANCE",
+    "SPAN_TERMINATION",
+    "SPAN_TOOL_DISPATCH",
+    "SPAN_TURN",
+    "InMemoryRawPayloadStore",
+    "InMemoryTraceSink",
+    "NoopTraceSink",
+    "RawPayloadStore",
+    "SpanStatus",
+    "TraceSink",
+    "TraceSpan",
+]

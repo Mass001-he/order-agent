@@ -16,12 +16,12 @@ from order_agent.runtime.contracts import (
     McpToolOutput,
     ToolBusinessError,
     ToolCall,
-    ToolResultMessage,
     UserLocationOutput,
 )
 from order_agent.runtime.executor import ToolRuntime
 from order_agent.runtime.policy import ToolPolicy
 from order_agent.runtime.registry import ToolDefinition, ToolRegistry, ToolSnapshot
+from order_agent.runtime.results import RawToolResult
 from order_agent.tools.local import build_local_tools
 
 HEALTHY_DEPENDENCIES = {"local-profile-store"}
@@ -65,7 +65,7 @@ def _invoke(
     snapshot: ToolSnapshot,
     call: ToolCall,
     context: ExecutionContext,
-) -> ToolResultMessage:
+) -> RawToolResult:
     return asyncio.run(runtime.invoke(snapshot, call, context))
 
 
@@ -99,7 +99,7 @@ def _custom_tool(handler: Any, **overrides: Any) -> ToolDefinition:
 def _invoke_custom(
     tool: ToolDefinition,
     context: ExecutionContext,
-) -> ToolResultMessage:
+) -> RawToolResult:
     """用单个自定义工具跑一次 invoke。"""
     registry = ToolRegistry()
     registry.register(tool)
@@ -122,18 +122,18 @@ def test_local_get_user_location() -> None:
     assert result.is_error is False
     assert result.error is None
 
-    location = UserLocationOutput.model_validate(json.loads(result.content))
+    location = UserLocationOutput.model_validate(result.payload)
     assert location.city == "北京"
     assert location.area == "朝阳门"
     assert location.longitude == 116.427
     assert location.latitude == 39.911
 
-    assert result.details == {
-        "version": "1.0.0",
-        "risk": "low",
-        "effect": "read",
-        "source": "local",
-    }
+    # 工具元数据在原始结果顶层字段，details 仅放附加事实
+    assert result.version == "1.0.0"
+    assert result.risk == "low"
+    assert result.effect == "read"
+    assert result.source == "local"
+    assert result.details == {}
 
 
 def test_local_get_drink_preference() -> None:
@@ -149,7 +149,7 @@ def test_local_get_drink_preference() -> None:
 
     assert result.is_error is False
 
-    preference = DrinkPreferenceOutput.model_validate(json.loads(result.content))
+    preference = DrinkPreferenceOutput.model_validate(result.payload)
     assert preference.favorite_product == "生椰拿铁"
     assert preference.cup_size == "大杯"
     assert preference.temperature == "热"
@@ -170,7 +170,7 @@ def test_unknown_user_gets_default_profile() -> None:
 
     assert result.is_error is False
 
-    location = UserLocationOutput.model_validate(json.loads(result.content))
+    location = UserLocationOutput.model_validate(result.payload)
     assert location.area == "默认区域"
     assert location.longitude == 116.3975
     assert location.latitude == 39.9087

@@ -164,16 +164,14 @@ def test_is_error_result_raises_mcp_tool_error() -> None:
     assert "远端说炸了" in excinfo.value.message
 
 
-def test_too_large_result_raises_retryable_result_too_large() -> None:
+def test_large_result_is_not_gated_by_normalize() -> None:
+    """功能点：体积治理已上收 ResultGovernor，normalize 不再按 max_chars 拦截大结果。"""
     spec = make_spec(max_chars=10)
     result = make_result({"data": "x" * 100})
 
-    with pytest.raises(ToolBusinessError) as excinfo:
-        normalize_mcp_result(spec, result)
+    normalized = normalize_mcp_result(spec, result)
 
-    assert excinfo.value.code == "RESULT_TOO_LARGE"
-    assert excinfo.value.retryable is True
-    assert "请缩小查询范围" in excinfo.value.message
+    assert normalized == {"ok": True, "data": "x" * 100}
 
 
 def test_success_result_strips_code_msg_and_success() -> None:

@@ -95,18 +95,6 @@ class ToolError(StrictModel):
         return self.retry_scope != "never"
 
 
-class ToolResultMessage(StrictModel):
-    """工具执行结果，作为一条 message 回填给 LLM。"""
-
-    tool_call_id: str
-    tool_name: str
-    content: str
-    is_error: bool = False
-    error: ToolError | None = None
-    # 用 default_factory 保证每个实例拿到独立的 dict，而不是共享同一个可变对象
-    details: dict[str, Any] = Field(default_factory=dict)
-
-
 class ArgumentValidationError(ValueError):
     """工具入参不满足契约（类型不符、缺字段、含多余字段）。"""
 
@@ -155,6 +143,8 @@ class ExecutionContext:
         confirmed_call_ids: 已获用户当场确认的调用 ID。
         trace_id: 会话/轮次追踪 ID，贯穿审批记录与审计日志。
         signal: 本轮中止信号；非空时 handler 可在检查点协作感知中止（见 order_agent.abort）。
+        round_no: 当前轮次编号（由 AgentLoop 每轮注入，供决策审计/执行审计标注）；
+            不在轮次内时为 None。
     """
 
     user_id: str
@@ -164,6 +154,7 @@ class ExecutionContext:
     confirmed_call_ids: frozenset[str] = frozenset()
     trace_id: str = ""
     signal: AbortSignal | None = None
+    round_no: int | None = None
 
 
 @dataclass(frozen=True)

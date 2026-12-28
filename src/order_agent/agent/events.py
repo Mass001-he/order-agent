@@ -13,6 +13,8 @@
 
 约束：本模块只定义数据契约，不含发射逻辑；不 import agent.loop，避免循环依赖。
 所有事件为 frozen dataclass，由 AgentLoop 在事件循环线程内同步发射。
+所有事件都带 trace_id（功能点：事件流与 trace/audit 同一追踪 ID；
+由 EventEmitter 在事件未自带时自动补齐）。
 """
 
 from __future__ import annotations
@@ -21,8 +23,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from ..llm.contracts import ChatDelta, ChatResponse, LLMStopReason, Message
-from ..runtime.contracts import ToolResultMessage
 from ..runtime.policy import Effect, Risk
+from ..runtime.results import ControlledToolResult, ResultGovernanceRecord
 from .contracts import RunOutcome
 
 # ---------------------------------------------------------------- 生命周期
@@ -33,6 +35,7 @@ class AgentStart:
     """一次 ``AgentLoop.run()`` 开始。"""
 
     type: Literal["agent_start"] = field(default="agent_start", init=False)
+    trace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +51,7 @@ class AgentEnd:
     type: Literal["agent_end"] = field(default="agent_end", init=False)
     messages: tuple[Message, ...]
     outcome: RunOutcome
+    trace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +60,7 @@ class TurnStart:
 
     type: Literal["turn_start"] = field(default="turn_start", init=False)
     round_no: int
+    trace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,17 +70,20 @@ class TurnEnd:
     Attributes:
         round_no: 与 TurnStart 相同的轮次编号（从 1 开始）。
         message: 本轮写入历史的 assistant 消息；未产出时为 None。
-        tool_results: 本轮分发的工具结果（参数非法回执走 message/tool_call_invalid 事件）。
+        tool_results: 本轮分发的受控工具结果（ControlledToolResult；参数非法
+            回执走 message/tool_call_invalid 事件）。
         stop_reason: 本轮 LLM 结束原因，或异常收尾时的 "error" / "aborted"。
         error: 本轮异常收尾时的错误信息。
+        trace_id: 会话追踪 ID。
     """
 
     type: Literal["turn_end"] = field(default="turn_end", init=False)
     round_no: int
     message: Message | None = None
-    tool_results: tuple[ToolResultMessage, ...] = ()
+    tool_results: tuple[ControlledToolResult, ...] = ()
     stop_reason: LLMStopReason | Literal["error"] | None = None
     error: str | None = None
+    trace_id: str = ""
 
 
 # ------------------------------------------------------------ 消息生命周期
@@ -91,6 +99,7 @@ class MessageStart:
 
     type: Literal["message_start"] = field(default="message_start", init=False)
     message: Message
+    trace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +109,7 @@ class MessageUpdate:
     type: Literal["message_update"] = field(default="message_update", init=False)
     message: Message
     assistant_message_event: ChatDelta
+    trace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +120,7 @@ class MessageEnd:
     message: Message
     # assistant 专用：保留 stop_reason / usage / cost 等元数据，供统计与审计使用
     response: ChatResponse | None = None
+    trace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +130,7 @@ class MessageDiscarded:
     type: Literal["message_discarded"] = field(default="message_discarded", init=False)
     message: Message
     reason: Literal["llm_error", "aborted", "no_content"]
+    trace_id: str = ""
 
 
 # ------------------------------------------------------------ 工具执行生命周期
@@ -134,6 +146,7 @@ class ToolExecutionStart:
     tool_call_id: str
     tool_name: str
     args: dict[str, Any]
+    trace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,14 +160,17 @@ class ToolExecutionUpdate:
     tool_name: str
     args: dict[str, Any]
     partial_result: Any
+    trace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class ToolExecutionEnd:
     """一次工具调用处理结束（成功、闸门拒绝、预算超限、审批未过或 ABORTED 都会发）。
 
+    ``result`` 是治理后的受控结果（ControlledToolResult，模型可见口径），
     ``result.error.code`` 给出具体原因（如 TOOL_DISABLED / APPROVAL_REQUIRED /
     RETRY_BUDGET_EXCEEDED / ABORTED）；与 ToolExecutionStart 按 tool_call_id 成对。
+    ``governance`` 是本次结果治理记录（ResultGovernanceRecord，审计/trace 事实源）。
     """
 
     type: Literal["tool_execution_end"] = field(
@@ -162,8 +178,10 @@ class ToolExecutionEnd:
     )
     tool_call_id: str
     tool_name: str
-    result: ToolResultMessage
+    result: ControlledToolResult
     is_error: bool
+    governance: ResultGovernanceRecord | None = None
+    trace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +194,7 @@ class ToolCallInvalid:
     tool_call_id: str
     tool_name: str
     message: str
+    trace_id: str = ""
 
 
 # -------------------------------------------------- 审批/确认（本项目扩展）
@@ -194,6 +213,7 @@ class ApprovalRequested:
     channels: tuple[Literal["approval", "confirmation"], ...]
     risk: Risk
     effect: Effect
+    trace_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +226,7 @@ class ApprovalResolved:
     tool_call_id: str
     tool_name: str
     outcome: Literal["granted", "denied", "pending"]
+    trace_id: str = ""
 
 
 # 统一联合类型：调用方用 isinstance 分发（与 llm.contracts.StreamEvent 同构）
