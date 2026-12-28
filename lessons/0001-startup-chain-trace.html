@@ -3,50 +3,53 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>第 1 课：从 uv run order-agent 到"你&gt; "——启动链路逐行追踪</title>
+<title>第 1 课：从 uv run order-agent 到"你&gt; "——启动链路逐行追踪（2026-12-26 版）</title>
 <link rel="stylesheet" href="../assets/course.css">
 </head>
 <body>
 <main>
 
-<div class="kicker">order-agent 启动链路 · 第 1 课</div>
+<div class="kicker">order-agent 启动链路 · 第 1 课 · 最新版</div>
 <h1>从 <code>uv run order-agent</code> 到"你&gt; "</h1>
 <p class="lede">
   这一课把一条命令敲进终端之后、程序安静地等在 <code>你&gt; </code> 提示符上的全过程，
-  拆成 <strong>18 个节点</strong>。每个节点都给出：它在哪一行代码、返回什么、
+  拆成 <strong>26 个节点</strong>。每个节点都给出：它在哪一行代码、返回什么、
   解决了什么工程问题，以及<strong>真实运行时的输出长什么样</strong>。
+  与 2026-12-22 的 18 节点版相比，新增了审批落库、循环护栏、流式输出与 SIGINT 处理。
 </p>
 
 <div class="meta">
-  <span>阅读时长 ≈ 25 分钟</span>
+  <span>阅读时长 ≈ 30 分钟</span>
   <span>配套速查表：<a href="../reference/startup-node-map.html">启动节点图</a></span>
   <span>术语表：<a href="../reference/glossary.html">GLOSSARY</a></span>
-  <span>下一课：用户输入之后发生了什么</span>
+  <span>实测采集：2026-12-26</span>
 </div>
 
 <div class="callout key">
   <span class="label">这一课的判据</span>
-  <p>读完你应该能<strong>不看代码</strong>说出：程序从命令行到提示符之间经过哪 18 个节点、每个节点归哪个文件；
-  拿到一段启动日志，能定位它卡在哪一段。</p>
-  <p>所有代码引用都是 <code>file:line</code> 形式，可以直接点开核对；所有终端输出都是在本机实跑采集的。</p>
+  <p>读完你应该能<strong>不看代码</strong>说出：程序从命令行到提示符之间经过哪 26 个节点、每个节点归哪个文件；
+  拿到一段启动日志，能定位它卡在哪一段；并且能说出旧版 18 节点之后新增的两条主线——
+  <strong>审批落库</strong>（节点 13、21）与<strong>护栏装配</strong>（节点 22、23）。</p>
+  <p>所有代码引用都是 <code>file:line</code> 形式，可以直接点开核对；所有终端输出都是本机实跑采集的。</p>
 </div>
 
 <nav class="toc">
   <strong>本节目录</strong>
   <ol>
-    <li><a href="#anchors">先看真实输出：四个锚点</a></li>
+    <li><a href="#anchors">先看真实输出：四个锚点（2026-12-26）</a></li>
+    <li><a href="#delta">与旧版 18 节点相比：变了什么</a></li>
     <li><a href="#stage-a">阶段 A：三条命令进到 Python（节点 01–02）</a></li>
     <li><a href="#stage-b">阶段 B：import 期——配置比 main() 更早落地（节点 03–04）</a></li>
-    <li><a href="#stage-c">阶段 C：main() 的主干分流（节点 05–10）</a></li>
-    <li><a href="#stage-d">阶段 D：_agent_session 的装配流水线（节点 11–16）</a></li>
-    <li><a href="#stage-e">阶段 E：启动就绪，与退出时的收尾（节点 17–18）</a></li>
-    <li><a href="#failures">失败分支矩阵：实测出来的三条岔路</a></li>
+    <li><a href="#stage-c">阶段 C：main() 的主干分流（节点 05–14）</a></li>
+    <li><a href="#stage-d">阶段 D：_agent_session 的装配流水线（节点 15–23）</a></li>
+    <li><a href="#stage-e">阶段 E：启动就绪，与退出时的收尾（节点 24–26）</a></li>
+    <li><a href="#failures">失败分支矩阵</a></li>
     <li><a href="#quiz">检索练习</a></li>
     <li><a href="#checklist">自测清单 · 下一课</a></li>
   </ol>
 </nav>
 
-<h2 id="anchors">先看真实输出：四个锚点</h2>
+<h2 id="anchors">先看真实输出：四个锚点（2026-12-26 实测）</h2>
 
 <p>先把这四段输出放在眼前。它们分别对应后面四个阶段，后面每个节点都会回到这里取证。</p>
 
@@ -55,11 +58,15 @@
 <pre><code>usage: order-agent [-h] [--check] [--ping] [--list-tools]
                    [--chat-only | --local-only | --mcp-only] [--provider NAME]
                    [--model NAME] [--allow-permission PERM] [--user-id ID]
-                   [--mcp-config PATH]
+                   [--tenant-id ID] [--mcp-config PATH] [--enable-shell]
+                   [--enable-fs-tools] [--approval-db PATH]
 
 基于 MCP 的智能点单助手
 ...
-  --mcp-config PATH     MCP 配置文件路径（默认 E:\python_project\demo\order-agent\mcp.json）</code></pre>
+  --tenant-id ID        会话租户标识，决定转账工具操作哪个租户的账户（默认读 AGENT_TENANT_ID）
+  --enable-shell        挂载 local_shell 教学载体工具（默认不挂载）
+  --enable-fs-tools     挂载只读文件工具 local_fs_read/local_fs_list/local_fs_grep（默认不挂载）
+  --approval-db PATH    审批记录库路径（默认读 APPROVAL_DB_PATH，留空用项目根 var/approvals.db）</code></pre>
 </div>
 
 <div class="evidence">
@@ -70,7 +77,7 @@
 <div class="evidence">
   <div class="evidence-head"><span>锚点 ③ · 工具清单</span><span class="src">uv run order-agent --list-tools</span></div>
 <pre><code>已禁用的 MCP Server（不连接、不注册）：mcd-mcp
-共挂载 10 个工具：
+共挂载 12 个工具：
   - coffee_queryShopList  permission=coffee:read risk=low effect=read source=mcp [可重试x1]
   - coffee_searchProductForMcp  permission=coffee:read risk=low effect=read source=mcp [可重试x1]
   - coffee_switchProduct  permission=coffee:order risk=medium effect=write source=mcp [需审批]
@@ -80,14 +87,20 @@
   - coffee_queryOrderDetailInfo  permission=coffee:read risk=low effect=read source=mcp [可重试x1]
   - coffee_cancelOrder  permission=coffee:order risk=high effect=write source=mcp [需审批]
   - local_get_user_location  permission=profile:read risk=low effect=read source=local [可重试x1]
-  - local_get_drink_preference  permission=profile:read risk=low effect=read source=local [可重试x1]</code></pre>
+  - local_get_drink_preference  permission=profile:read risk=low effect=read source=local [可重试x1]
+  - local_transfer  permission=transfer:execute risk=high effect=commit source=local [需审批, 需确认]
+  - finish_task  permission=task:finish risk=low effect=read source=local [可重试x1]</code></pre>
 </div>
 
 <div class="evidence">
-  <div class="evidence-head"><span>锚点 ④ · 启动就绪</span><span class="src">uv run order-agent（喂入 exit）</span></div>
-<pre><code>已连接 provider=deepseek model=deepseek-v4-flash
-已挂载 10 个工具：coffee_queryShopList, coffee_searchProductForMcp, coffee_switchProduct, coffee_queryProductDetailInfo, coffee_previewOrder, coffee_createOrder, coffee_queryOrderDetailInfo, coffee_cancelOrder ...
-已授予权限：coffee:order, coffee:read, profile:read
+  <div class="evidence-head"><span>锚点 ④ · 启动就绪</span><span class="src">"exit" | uv run order-agent</span></div>
+<pre><code>INFO order_agent.mcp.connection: mcp_server_disabled servers=mcd-mcp
+INFO order_agent.mcp.connection: mcp_connected server=my-coffee tools=8
+INFO order_agent.mcp.setup: mcp_registry_built tools=8 servers=1
+INFO order_agent.toolchain: toolchain_built mounted=12 denied=0 permissions=coffee:order,coffee:read,profile:read,task:finish,transfer:execute
+已连接 provider=deepseek model=deepseek-v4-flash
+已挂载 12 个工具：coffee_queryShopList, coffee_searchProductForMcp, coffee_switchProduct, coffee_queryProductDetailInfo, coffee_previewOrder, coffee_createOrder, coffee_queryOrderDetailInfo, coffee_cancelOrder ...
+已授予权限：coffee:order, coffee:read, profile:read, task:finish, transfer:execute
 有副作用的操作会先向你确认；输入 exit 退出。
 
 你&gt; bye</code></pre>
@@ -96,8 +109,64 @@
 <div class="callout insight">
   <span class="label">读法</span>
   <p>锚点 ④ 的最后一行是本课的<strong>终点</strong>：程序停在 <code>input("\n你&gt; ")</code> 上等你说话。
-  锚点 ③ 的 10 行工具，是启动阶段唯一真正的"产物"——它们决定了模型接下来能看到什么、能调什么。</p>
+  锚点 ③ 的 12 行工具（8 个远端 + 4 个本地）是启动阶段唯一真正的"产物"——它们决定了模型接下来能看到什么、能调什么。
+  和旧版相比，锚点 ④ 多了 4 行 <code>order_agent.*</code> 的 INFO 日志、工具数 10 → 12、权限 3 → 5。</p>
 </div>
+
+<h2 id="delta">与旧版 18 节点相比：变了什么</h2>
+
+<p>旧课对应的代码点是 <code>22ba582</code>（当时 main.py 约 590 行）。之后 7 次提交把 main.py 改到了 891 行，
+影响启动流程的变化有 7 处。读旧笔记时，按这张表校正：</p>
+
+<table class="matrix">
+  <thead>
+    <tr><th>变化</th><th>旧版（18 节点）</th><th>最新版（26 节点）</th><th>节点</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>CLI 参数</td>
+      <td>11 个参数</td>
+      <td>新增 <code>--tenant-id</code> / <code>--enable-shell</code> / <code>--enable-fs-tools</code> / <code>--approval-db</code></td>
+      <td>06</td>
+    </tr>
+    <tr>
+      <td>工具链选项</td>
+      <td><code>build_toolchain</code> 直接收一堆关键字参数</td>
+      <td><code>ToolchainOptions</code> 冻结数据类；新增 <code>env_path</code> 与可选 fs/shell 工具</td>
+      <td>09、18、19</td>
+    </tr>
+    <tr>
+      <td>审批</td>
+      <td><code>_make_approver</code> / <code>_make_confirmer</code> 各做一个闭包</td>
+      <td><code>SqliteApprovalStore</code> + <code>StoreBackedGate</code> 落库；同一个 gate 兼任两条通道</td>
+      <td>13、21</td>
+    </tr>
+    <tr>
+      <td>本地工具</td>
+      <td>2 个画像工具</td>
+      <td>4 个：+ <code>local_transfer</code>、<code>finish_task</code>；另有可选 fs/shell 工具</td>
+      <td>19</td>
+    </tr>
+    <tr>
+      <td>循环与护栏</td>
+      <td><code>AgentLoop</code> 直接传参；轮次上限在内核</td>
+      <td><code>AgentLoopOptions</code>；<code>LoopGuard([ProgressGuard, MaxRoundsGuard])</code> 挂 <code>finish_turn</code>/<code>finalize</code> 钩子</td>
+      <td>22、23</td>
+    </tr>
+    <tr>
+      <td>REPL</td>
+      <td>阻塞 <code>input()</code> + 一次性打印</td>
+      <td>SIGINT 处理器 + <code>_StreamPrinter</code> 流式 + <code>/reset</code> + 按 <code>status</code> 收束提示</td>
+      <td>25</td>
+    </tr>
+    <tr>
+      <td>挂载结果</td>
+      <td>10 个工具 / 3 项权限</td>
+      <td>12 个工具 / 5 项权限（+ <code>task:finish</code>、<code>transfer:execute</code>）</td>
+      <td>24</td>
+    </tr>
+  </tbody>
+</table>
 
 <h2 id="stage-a">阶段 A：三条命令进到 Python（节点 01–02）</h2>
 
@@ -109,7 +178,7 @@
 order-agent = "order_agent.main:main"
 
 [build-system]
-requires = ["uv_build>=0.13.10,&lt;0.14.0"]
+requires = ["uv_build&gt;=0.13.10,&lt;0.14.0"]
 build-backend = "uv_build"</code></pre>
     <span class="role">它解决什么</span>
     <p>你敲的是 <code>uv run order-agent</code>，但操作系统并不知道 <code>order-agent</code> 是什么。
@@ -117,17 +186,10 @@ build-backend = "uv_build"</code></pre>
     <ol>
       <li><strong>认项目</strong>：从当前目录向上找 <code>pyproject.toml</code>，确定项目根；</li>
       <li><strong>保环境</strong>：对照 <code>uv.lock</code> 确认 <code>.venv</code> 与依赖一致，不一致就同步。
-      uv 默认把项目本体以<strong>可编辑模式</strong>装进 venv——所以你改 <code>src/order_agent/</code> 里的代码，
-      下一次 <code>uv run</code> 立刻生效，不需要重装；</li>
-      <li><strong>找入口</strong>：读 <code>[project.scripts]</code>，知道 <code>order-agent</code> 这个命令
-      实际等于 <code>order_agent.main:main</code>。</li>
+      uv 默认把项目本体以<strong>可编辑模式</strong>装进 venv——改 <code>src/order_agent/</code> 里的代码，下一次 <code>uv run</code> 立刻生效；</li>
+      <li><strong>找入口</strong>：读 <code>[project.scripts]</code>，知道 <code>order-agent</code> 实际等于 <code>order_agent.main:main</code>。</li>
     </ol>
     <p>注意 entry point 表需要先定义构建系统（这里是 <code>uv_build</code>），否则这条声明无处落地。</p>
-    <span class="role">实测</span>
-    <div class="evidence">
-      <div class="evidence-head"><span>项目脚本生效</span><span class="src">uv run order-agent --help</span></div>
-<pre><code>usage: order-agent [-h] [--check] [--ping] [--list-tools] ...</code></pre>
-    </div>
     <div class="callout gotcha">
       <span class="label">排障点</span>
       <p>如果 <code>uv run order-agent</code> 报"命令不存在"，问题在 <code>pyproject.toml</code> 的
@@ -140,7 +202,7 @@ build-backend = "uv_build"</code></pre>
 <div class="node" id="n02">
   <div class="node-head"><span class="node-no">节点 02</span><h3>控制台脚本被调用：<code>main()</code> 接手</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:517-520、main.py:587-588</p>
+    <p class="sig">main.py:819-887、main.py:890-891</p>
 <pre class="code"><code>def main(argv: list[str] | None = None) -&gt; None:
     """order-agent 命令行入口。"""
     _guard_console_encoding()
@@ -170,12 +232,15 @@ if __name__ == "__main__":
 <div class="node" id="n03">
   <div class="node-head"><span class="node-no">节点 03</span><h3>import 链把 config 拉进来，.env 当场落地</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:29 → llm/__init__.py:33 → llm/factory.py:5 → config.py:69-70</p>
-<pre class="code"><code># main.py 顶部的第一行 import
-from .agent.loop import AgentLoop
+    <p class="sig">main.py:37 → agent/__init__.py:46 → agent/loop.py:87 → llm/__init__.py:42 → llm/factory.py:5 → config.py:69-70</p>
+<pre class="code"><code># main.py 顶部的第一条 import（会先初始化 order_agent.agent 包）
+from .agent.events import AgentEvent, MessageDiscarded, MessageEnd, MessageUpdate
+
+# agent/__init__.py 里再 import 主循环
+from .loop import AgentLoop, detect_termination
 
 # agent/loop.py 里又 import 了 llm 子包
-from ..llm.contracts import LLMProvider, Message, to_assistant_message
+from ..llm.contracts import LLMProvider, LLMStopReason, Message
 
 # 导入 llm 子包会先执行 llm/__init__.py，其中：
 from .factory import build_quota, create_llm
@@ -198,17 +263,20 @@ def load_env_file(path: Path | None = None) -&gt; bool:
     global _ACTIVE_ENV_FILE
     _ACTIVE_ENV_FILE = target
     return load_dotenv(dotenv_path=target, override=True)</code></pre>
+    <p>main.py:54-61 后面又直接 <code>from .config import ...</code>，但此时模块已在 <code>sys.modules</code> 里，不会再执行一遍。</p>
     <span class="role">它解决什么</span>
     <p>用<strong>字段名大写就是环境变量名</strong>这条约定，把 <code>Settings</code> 字段和
-    <code>.env</code> 里的键一一对应，不需要任何映射表。三个细节值得记住：</p>
+    <code>.env</code> 里的键一一对应，不需要映射表。三个细节值得记住：</p>
     <ul>
-      <li><code>override=True</code>：<code>.env</code> 的值<strong>覆盖</strong>进程里已有的同名环境变量。
-      换句话说 <code>.env</code> 优先级最高；</li>
+      <li><code>override=True</code>：<code>.env</code> 的值<strong>覆盖</strong>进程里已有的同名环境变量；</li>
       <li><code>parents[2]</code>：从 <code>src/order_agent/config.py</code> 上溯两级正好是项目根，
       所以从任何子目录启动都能找到同一个 <code>.env</code>；</li>
       <li><code>_ACTIVE_ENV_FILE</code>：记录"这次实际加载的是哪个文件"，
-      运行中改这个文件才能被<strong>禁用名单轮询</strong>感知到（<code>ToolChain.refresh</code> 后面会用到）。</li>
+      运行中改这个文件才能被<strong>禁用名单轮询</strong>感知到（节点 19 的 <code>ToolChain.refresh</code> 会用到）。</li>
     </ul>
+    <p>新版在 <code>Settings</code> 里多了四个参与启动的字段：
+    <code>mcp_denied_tools</code>（config.py:139-140）、<code>agent_tenant_id</code>（147-148）、
+    <code>agent_stagnation_window</code>（152-154）、<code>approval_db_path</code>（155-157）。</p>
     <span class="role">实测</span>
     <div class="evidence">
       <div class="evidence-head"><span>只导入 config，配置就已经生效</span><span class="src">uv run python -c "import order_agent.config as c; print(c.active_env_file()); print(c.get_settings().provider)"</span></div>
@@ -218,30 +286,34 @@ PROVIDER = deepseek</code></pre>
     <div class="callout insight">
       <span class="label">为什么这件事值得记住</span>
       <p>因为它决定了<strong>配置在什么时刻可用</strong>。任何在 import 期就读取配置的模块，
-      都拿到的是同一份数据；而任何在运行期读 <code>os.environ</code> 的代码，
-      看到的可能已经被 <code>load_dotenv</code> 覆盖过的值。想验证某个配置到底来自哪里，
-      就得知道这条时间线。</p>
+      都拿到同一份数据；而任何在运行期读 <code>os.environ</code> 的代码，
+      看到的可能已经被 <code>load_dotenv</code> 覆盖过的值。想验证某个配置到底来自哪里，就得知道这条时间线。</p>
     </div>
   </div>
 </div>
 
 <div class="node" id="n04">
-  <div class="node-head"><span class="node-no">节点 04</span><h3>import 链同时拉起重依赖：MCP SDK、httpx2、jsonschema</h3></div>
+  <div class="node-head"><span class="node-no">节点 04</span><h3>import 链同时拉起重依赖：MCP SDK、httpx2、jsonschema、sqlite3</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:51 → mcp/connection.py:23-24 → mcp/setup.py:17-20</p>
+    <p class="sig">main.py:70-80 → mcp/connection.py:23-24 → mcp/setup.py:17；main.py:48-53 → approvals/store.py:24-28</p>
 <pre class="code"><code># main.py
 from .mcp.connection import DEFAULT_CONFIG_PATH
+from .approvals import ApprovalStore, GateDecisionInfo, SqliteApprovalStore, StoreBackedGate
 
 # mcp/connection.py —— 仅仅为了一个默认路径，却拖进了整个 MCP 客户端
 from mcp import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
 # mcp/setup.py
-import jsonschema</code></pre>
+import jsonschema
+
+# approvals/store.py（标准库）
+import sqlite3</code></pre>
     <span class="role">它解决什么</span>
-    <p>这不是 bug，是<strong>代价</strong>：只要 <code>main.py</code> 被导入，MCP SDK 与 httpx2 就已经进内存了。
-    即使你只跑 <code>--check</code>（根本不连 MCP），这些 import 的成本照样付。</p>
-    <p>本机实测的依赖版本：<code>mcp 2.3.0</code> / <code>httpx2 2.18.1</code> / <code>pydantic 2.14.4</code>。</p>
+    <p>这不是 bug，是<strong>代价</strong>：只要 <code>main.py</code> 被导入，MCP SDK、httpx2、jsonschema 就已经进内存了。
+    即使你只跑 <code>--check</code>（根本不连 MCP），这些 import 的成本照样付。
+    新版还多了一条 <code>approvals</code> 导入链，把标准库 <code>sqlite3</code> 也带了进来（代价很小）。</p>
+    <p>本机实测的依赖版本：<code>mcp 2.3.0</code> / <code>httpx2 2.18.1</code> / <code>pydantic 2.14.4</code> / <code>Python 3.11.18</code>。</p>
     <div class="callout gotcha">
       <span class="label">改代码时的连带影响</span>
       <p>把 <code>DEFAULT_CONFIG_PATH</code> 从 <code>mcp/connection.py</code> 挪到别处，
@@ -252,12 +324,16 @@ import jsonschema</code></pre>
   </div>
 </div>
 
-<h2 id="stage-c">阶段 C：main() 的主干分流（节点 05–10）</h2>
+<h2 id="stage-c">阶段 C：main() 的主干分流（节点 05–14）</h2>
+
+<p>从 <code>main()</code> 第一行开始，到 <code>asyncio.run</code> 启动会话为止。
+这一段先处理「早返回分支」（<code>--check</code> / <code>--list-tools</code> / <code>--chat-only</code>），
+只有走到最后才会打开审批库并进入异步世界。</p>
 
 <div class="node" id="n05">
   <div class="node-head"><span class="node-no">节点 05</span><h3>_guard_console_encoding()：让控制台不要被字符搞崩</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:169-183</p>
+    <p class="sig">main.py:218-232</p>
 <pre class="code"><code>def _guard_console_encoding() -&gt; None:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -277,33 +353,43 @@ import jsonschema</code></pre>
 </div>
 
 <div class="node" id="n06">
-  <div class="node-head"><span class="node-no">节点 06</span><h3>argparse 解析参数：四种运行模式在这里定下来</h3></div>
+  <div class="node-head"><span class="node-no">节点 06</span><h3>argparse 解析参数：四种模式与四个新参数</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:67-140（互斥组在 90-108）</p>
+    <p class="sig">main.py:92-189（互斥组 115-133；新参数 158-188）</p>
 <pre class="code"><code>modes = parser.add_mutually_exclusive_group()
 modes.add_argument("--chat-only", action="store_true", dest="chat_only", ...)
 modes.add_argument("--local-only", action="store_true", dest="local_only", ...)
-modes.add_argument("--mcp-only",  action="store_true", dest="mcp_only", ...)</code></pre>
+modes.add_argument("--mcp-only",  action="store_true", dest="mcp_only", ...)
+...
+parser.add_argument("--tenant-id", metavar="ID", dest="tenant_id", ...)
+parser.add_argument("--enable-shell", action="store_true", dest="enable_shell", ...)
+parser.add_argument("--enable-fs-tools", action="store_true", dest="enable_fs_tools", ...)
+parser.add_argument("--approval-db", metavar="PATH", dest="approval_db", ...)</code></pre>
     <span class="role">它解决什么</span>
     <p>互斥组保证"纯对话 / 只本地 / 只远端"三者不能同时出现——它们描述的是三份不同的工具集合，
     同时指定在语义上自相矛盾，argparse 直接报错退出，而不是留给你在后面写 if 兜底。</p>
-    <p>另外三个参数值得单独记：<code>--provider</code> / <code>--model</code>（临时切换，不写回 <code>.env</code>）、
-    <code>--allow-permission</code>（可重复）、<code>--mcp-config</code>（默认指向项目根的 <code>mcp.json</code>）。</p>
+    <p>新增的四个参数各自流向后续节点：<br>
+    <code>--tenant-id</code> → <code>ToolchainOptions.tenant_id</code> → <code>ExecutionContext.tenant_id</code>（转账工具按租户操作 mock 账户）；<br>
+    <code>--enable-shell</code> / <code>--enable-fs-tools</code> → 额外本地工具（节点 19）；<br>
+    <code>--approval-db</code> → 审批记录库路径（节点 13）。</p>
     <span class="role">实测</span>
     <div class="evidence">
-      <div class="evidence-head"><span>互斥组与默认值</span><span class="src">uv run order-agent --help</span></div>
+      <div class="evidence-head"><span>互斥组与新增参数</span><span class="src">uv run order-agent --help</span></div>
 <pre><code>  --chat-only           纯对话模式，不接任何工具
   --local-only          只挂载本地工具，不连 MCP
   --mcp-only            只连接 MCP 工具，不挂本地工具
-  --mcp-config PATH     MCP 配置文件路径（默认 E:\python_project\demo\order-agent\mcp.json）</code></pre>
+  --tenant-id ID        会话租户标识，决定转账工具操作哪个租户的账户（默认读 AGENT_TENANT_ID）
+  --enable-shell        挂载 local_shell 教学载体工具（默认不挂载）
+  --enable-fs-tools     挂载只读文件工具 local_fs_read/local_fs_list/local_fs_grep（默认不挂载）
+  --approval-db PATH    审批记录库路径（默认读 APPROVAL_DB_PATH，留空用项目根 var/approvals.db）</code></pre>
     </div>
   </div>
 </div>
 
 <div class="node" id="n07">
-  <div class="node-head"><span class="node-no">节点 07</span><h3>get_settings()：进程内的配置快照</h3></div>
+  <div class="node-head"><span class="node-no">节点 07</span><h3>get_settings() 与 _apply_overrides()：配置快照 + 临时覆盖</h3></div>
   <div class="node-body">
-    <p class="sig">config.py:202-205（构造在 155-168）</p>
+    <p class="sig">config.py:210-213、163-176；main.py:192-215、824-828</p>
 <pre class="code"><code>@lru_cache(maxsize=1)
 def get_settings() -&gt; Settings:
     """返回进程内缓存的 Settings。"""
@@ -316,47 +402,27 @@ for name in cls.model_fields:
         continue
     values[name] = raw
 return cls(**values)</code></pre>
+    <p class="sig">main.py:192-215 —— 命令行临时覆盖，不写回 .env</p>
+<pre class="code"><code>def _apply_overrides(settings, provider, model) -&gt; Settings:
+    updates: dict[str, Any] = {}
+    target = settings.provider
+    if provider:
+        target = provider.strip().lower()
+        if target not in SUPPORTED_PROVIDERS:
+            raise ValueError(f"未知的 provider={provider!r}，...")
+        updates["llm_provider"] = target
+    if model:
+        updates[f"{target}_model"] = model
+    if not updates:
+        return settings
+    return settings.model_copy(update=updates)</code></pre>
     <span class="role">它解决什么</span>
-    <p>三个决定：</p>
     <ul>
-      <li><strong>字段名大写即变量名</strong>：<code>deepseek_api_key</code> ↔ <code>DEEPSEEK_API_KEY</code>。
-      加一个新配置项只需在 <code>Settings</code> 上加字段，不用改任何映射代码；</li>
-      <li><strong>类型由 pydantic 兜底</strong>：<code>llm_max_retries: int = 2</code> 收到 <code>"3"</code> 会被自动转成整数，
-      收到 <code>"abc"</code> 会在构造时直接报错，而不是留到运行时才炸；</li>
-      <li><strong><code>lru_cache(maxsize=1)</code></strong>：整个进程只构造一次 <code>Settings</code>。
-      这让它成为一份<strong>配置快照</strong>——运行中改 <code>.env</code> 不会让它自动更新
-      （唯一例外是 <code>MCP_DISABLED_SERVERS</code>，它走文件轮询而不是环境变量，见节点 15 之后的 <code>ToolChain.refresh</code>）。</li>
+      <li><strong>字段名大写即变量名</strong>：<code>deepseek_api_key</code> ↔ <code>DEEPSEEK_API_KEY</code>。加配置项只需在 <code>Settings</code> 上加字段；</li>
+      <li><strong>类型由 pydantic 兜底</strong>：<code>"3"</code> 自动转 int，<code>"abc"</code> 在构造时报错；</li>
+      <li><strong><code>lru_cache(maxsize=1)</code></strong>：整个进程只构造一次 <code>Settings</code>——运行中改 <code>.env</code> 不会自动更新（例外是 <code>MCP_DISABLED_SERVERS</code> 与 <code>MCP_DENIED_TOOLS</code> 走"读文件"路径，见节点 19）；</li>
+      <li><strong><code>model_copy(update=...)</code></strong>：返回新对象，磁盘上的 <code>.env</code> 一个字节不变。<code>--model</code> 依赖 <code>target</code>（给了 <code>--provider</code> 就落到新 provider 的字段上，否则落到当前 provider）。</li>
     </ul>
-    <div class="callout gotcha">
-      <span class="label">由此产生的两条纪律</span>
-      <p>其一：改 <code>.env</code> 里的 <code>LLM_PROVIDER</code> 后必须重启进程才生效；
-      其二：需要运行期生效的配置（禁用名单）必须走"读文件"而不是"读环境变量"的路径。</p>
-    </div>
-  </div>
-</div>
-
-<div class="node" id="n08">
-  <div class="node-head"><span class="node-no">节点 08</span><h3>_apply_overrides()：命令行临时覆盖，不写回 .env</h3></div>
-  <div class="node-body">
-    <p class="sig">main.py:143-166</p>
-<pre class="code"><code>if provider:
-    target = provider.strip().lower()
-    if target not in SUPPORTED_PROVIDERS:
-        raise ValueError(f"未知的 provider={provider!r}，可选值：{' / '.join(SUPPORTED_PROVIDERS)}")
-    updates["llm_provider"] = target
-
-if model:
-    updates[f"{target}_model"] = model
-
-if not updates:
-    return settings
-return settings.model_copy(update=updates)</code></pre>
-    <span class="role">它解决什么</span>
-    <p><code>model_copy(update=...)</code> 返回的是<strong>新对象</strong>，原对象不动。
-    也就是说"临时切换"在内存里生效，磁盘上的 <code>.env</code> 一个字节都不会变。</p>
-    <p>注意 <code>--model</code> 依赖 <code>--provider</code> 的结果：不给 <code>--provider</code> 时，
-    <code>target</code> 取自当前配置的 provider，即 <code>{provider}_model</code>。
-    这就是"换模型"必须搭配"换 provider"时才生效的原因。</p>
     <span class="role">实测</span>
     <div class="evidence">
       <div class="evidence-head"><span>配置解析结果</span><span class="src">uv run order-agent --check</span></div>
@@ -365,532 +431,1054 @@ return settings.model_copy(update=updates)</code></pre>
   </div>
 </div>
 
-<div class="node" id="n09">
-  <div class="node-head"><span class="node-no">节点 09</span><h3>模式判定与三份输入合并</h3></div>
+<div class="node" id="n08">
+  <div class="node-head"><span class="node-no">节点 08</span><h3>--check / --ping：配置自检的早返回分支</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:506-514、535-537</p>
+    <p class="sig">main.py:830-834、240-275</p>
+<pre class="code"><code>if args.check:
+    _check(settings)
+    if args.ping:
+        asyncio.run(_ping(settings))
+    return</code></pre>
+<pre class="code"><code>def _check(settings: Settings) -&gt; None:
+    try:
+        _, base_url, model = settings.resolve_llm()
+    except (ConfigurationError, ValueError) as exc:
+        print(f"LLM: FAILED: {exc}")
+        return
+    print(f"LLM provider: {settings.provider} (model: {model}, base_url: {base_url})")
+
+async def _ping(settings: Settings) -&gt; None:
+    llm = create_llm(settings)
+    resp = await llm.complete([{"role": "user", "content": "ping"}])
+    ...  # 打印 latency / 空回复检查
+    finally: await llm.aclose()</code></pre>
+    <span class="role">它解决什么</span>
+    <p>这是一条<strong>不进入装配流水线</strong>的分支：不连 MCP、不建审批库、不装工具链。
+    <code>_check</code> 只验证配置三元组；<code>--ping</code> 再发一条真实请求验证 key 与网络，并测量延迟。
+    失败也<strong>不阻塞进程</strong>（只打印 <code>FAILED</code>），方便在脚本里当健康检查用。</p>
+  </div>
+</div>
+
+<div class="node" id="n09">
+  <div class="node-head"><span class="node-no">节点 09</span><h3>_resolve_modes + _build_toolchain_options：三份输入收敛成 ToolchainOptions</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:785-793、796-816；toolchain.py:47-94</p>
 <pre class="code"><code>def _resolve_modes(args) -&gt; tuple[bool, bool]:
-    """按命令行参数算出 (是否挂本地工具, 是否连 MCP)。"""
     if args.chat_only:  return False, False
     if args.local_only: return True, False
     if args.mcp_only:   return False, True
     return True, True          # 默认：本地 + 远端
 
 include_local, include_mcp = _resolve_modes(args)
-allowlist = merge_allowlists(args.allow_permission, settings.agent_permissions)
-disabled_servers = parse_disabled_servers(settings.mcp_disabled_servers)
-user_id = args.user_id or settings.agent_user_id</code></pre>
-    <p class="sig">permissions.py:112-114 —— 命令行优先</p>
-<pre class="code"><code>if cli_allowlist:
-    return frozenset(item.strip() for item in cli_allowlist if item.strip())
-return parse_allowlist(env_allowlist)</code></pre>
+toolchain_options = _build_toolchain_options(
+    args, settings, include_local=include_local, include_mcp=include_mcp
+)</code></pre>
+    <p class="sig">main.py:796-816</p>
+<pre class="code"><code>def _build_toolchain_options(args, settings, *, include_local, include_mcp):
+    return ToolchainOptions(
+        include_local=include_local,
+        include_mcp=include_mcp,
+        include_shell=bool(args.enable_shell),
+        include_fs_tools=bool(args.enable_fs_tools),
+        allowlist=merge_allowlists(args.allow_permission, settings.agent_permissions),
+        disabled_servers=parse_disabled_servers(settings.mcp_disabled_servers),
+        user_id=args.user_id or settings.agent_user_id,
+        tenant_id=args.tenant_id or settings.agent_tenant_id,
+        degrade_on_mcp_failure=include_local,
+        on_notice=_notice,
+        env_path=active_env_file(),
+    )</code></pre>
     <span class="role">它解决什么</span>
-    <p>三个布尔量从这里开始贯穿全流程：<code>include_local</code> 决定要不要挂本地画像工具，
-    <code>include_mcp</code> 决定要不要连远端——它们同时决定了<strong>失败时能不能降级</strong>
-    （节点 14 会看到 <code>degrade_on_mcp_failure=include_local</code>）。</p>
-    <p>权限白名单的合并规则是"命令行一旦给了，就完全不看环境变量"，而不是两者取并集——
-    这让命令行始终是更严格的那一层。</p>
+    <p>旧版是"把一堆参数逐个传给 build_toolchain"，现在收敛成一个冻结数据类 <code>ToolchainOptions</code>（toolchain.py:47-94），
+    由 <code>build_toolchain</code> 与 <code>toolchain_session</code> 共用。要点：</p>
+    <ul>
+      <li><code>include_local</code> 与 <code>include_mcp</code> 同时决定<strong>失败时能不能降级</strong>：<code>degrade_on_mcp_failure=include_local</code>——有本地兜底才允许降级；</li>
+      <li>权限白名单合并规则是"命令行一旦给了，就完全不看环境变量"（permissions.py:112-114），而不是取并集；</li>
+      <li><code>disabled_servers</code> 来自配置快照里的 <code>MCP_DISABLED_SERVERS</code>；运行期的变化由 ToolChain.refresh 轮询 <code>.env</code> 文件感知；</li>
+      <li><code>env_path=active_env_file()</code> 把"本次实际加载的 .env"带进工具链，<code>toolchain_session</code> 会用它读 <code>MCP_DENIED_TOOLS</code>，refresh 用它轮询禁用名单；</li>
+      <li><strong>有两个字段故意不在这里填</strong>：<code>approval_store</code> 要到 <code>_agent_session</code> 里用 <code>replace(options, approval_store=store)</code> 注入（节点 18）；<code>denied_tools</code> 留 None，由 <code>toolchain_session</code> 从 <code>.env</code> 读（节点 18）。</li>
+    </ul>
   </div>
 </div>
 
 <div class="node" id="n10">
-  <div class="node-head"><span class="node-no">节点 10</span><h3>logging 初始化 + asyncio.run()：整个会话共用一个事件循环</h3></div>
+  <div class="node-head"><span class="node-no">节点 10</span><h3>--list-tools：走同一条装配路径的只读探针</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:565-580</p>
-<pre class="code"><code>logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-# httpx 的 INFO 日志会把每次请求都打出来，对交互式对话太吵
-for noisy in ("httpx", "httpx2", "httpcore"):
-    logging.getLogger(noisy).setLevel(logging.WARNING)
-
-try:
-    asyncio.run(_agent_session(settings, include_local=..., include_mcp=..., ...))
-except (ConfigurationError, ValueError, NotImplementedError) as exc:
-    print(f"配置错误: {exc}")
-except Exception as exc:
-    print(f"运行失败: {exc}")</code></pre>
+    <p class="sig">main.py:844-851、747-782</p>
+<pre class="code"><code>if args.list_tools:
+    try:
+        asyncio.run(_list_tools(toolchain_options, args.mcp_config))
+    except (ConfigurationError, ValueError) as exc:
+        print(f"配置错误: {exc}")
+    except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
+        print(f"运行失败: {exc}")
+    return</code></pre>
+<pre class="code"><code>async def _list_tools(options, mcp_config_path) -&gt; None:
+    specs = _load_specs_or_degrade(options, mcp_config_path)
+    if specs is None:
+        return
+    async with toolchain_session(specs, options) as chain:
+        chain.refresh()                        # 反映 .env 里的最新禁用名单
+        disabled = [spec.name for spec in specs if not spec.enabled]
+        if disabled:
+            print(f"已禁用的 MCP Server（不连接、不注册）：{', '.join(disabled)}")
+        print(f"共挂载 {len(chain.tool_names)} 个工具：")
+        for name in chain.tool_names:
+            tool = chain.snapshot.tools[name]
+            policy = tool.policy
+            flags: list[str] = []
+            if policy.needs_approval:      flags.append("需审批")
+            if policy.needs_confirmation:  flags.append("需确认")
+            if policy.retry_eligible:      flags.append(f"可重试x{policy.max_retries}")
+            suffix = f" [{', '.join(flags)}]" if flags else ""
+            print(f"  - {name}  permission={policy.permission} risk={policy.risk} "
+                  f"effect={policy.effect} source={tool.source}{suffix}")
+        if chain.grants.denied:
+            print(f"\n因权限白名单被摘除 {len(chain.grants.denied)} 个工具：")
+            for name in chain.grants.denied_names:
+                print(f"  - {name}")</code></pre>
     <span class="role">它解决什么</span>
-    <p>三件事，一件比一件隐蔽：</p>
-    <ol>
-      <li><strong>降噪</strong>：把 httpx 系日志压到 WARNING，否则每个 HTTP 请求都会打一行，
-      和模型的回答混在一起；</li>
-      <li><strong>唯一入口</strong>：<code>asyncio.run()</code> 新建事件循环、跑完协程、关闭循环。
-      整个会话——MCP 连接、LLM 请求、工具执行——都跑在这<strong>同一个循环</strong>里，
-      所以一次 <code>asyncio.run</code> 就能撑起整个交互过程；</li>
-      <li><strong>错误分层</strong>：配置类错误（缺 API key、provider 拼错）打印"配置错误"，
-      其他异常打印"运行失败"，都<strong>不打印堆栈</strong>——这是 CLI 入口的体面。</li>
-    </ol>
-    <p>由于 <code>asyncio.run</code> 结束后会关闭循环，任何"需要一直活着"的东西（HTTP 连接池、MCP 会话）
-    都必须在<strong>协程内部</strong>创建和关闭——这就是节点 14 用 <code>async with</code> 的原因。</p>
+    <p>这是一条<strong>早返回</strong>分支：走的是和正式会话<strong>同一条装配路径</strong>
+    （读配置 → 连 MCP → <code>build_toolchain</code>），但<strong>不建审批库、不建 LLM、不进 REPL</strong>。
+    所以 <code>--list-tools</code> 打印出来的东西，就是正式会话里模型会看到的工具快照——排障时最可信的对照物。</p>
+    <p>三个细节：</p>
+    <ul>
+      <li><code>chain.refresh()</code>（toolchain.py:150-167）：建链时用的是配置快照里的禁用名单，
+      refresh 再读一次 <code>.env</code> 文件，把运行中刚改过的 <code>MCP_DISABLED_SERVERS</code> 应用上去；</li>
+      <li>标记后缀 <code>[需审批, 需确认, 可重试x1]</code> 不是手写的，是从 <code>policy</code> 的三个派生布尔字段拼出来的；</li>
+      <li><code>chain.grants.denied</code> 是<strong>白名单摘除</strong>清单（模型看不见它们），和 <code>MCP_DENIED_TOOLS</code> 的<strong>黑名单摘除</strong>是两回事。</li>
+    </ul>
+    <div class="callout gotcha">
+      <span class="label">对照锚点 ③</span>
+      <p>锚点 ③ 的 12 行工具就是这个函数打印的。注意它<strong>没有</strong> <code>INFO order_agent.*</code> 日志行——
+      不是没有日志代码，而是 <code>logging.basicConfig</code> 排在这条分支 return 之后（节点 12）。
+      另外它<strong>仍然会真连 MCP</strong>：清单可信的代价。</p>
+    </div>
   </div>
 </div>
 
-<h2 id="stage-d">阶段 D：_agent_session 的装配流水线（节点 11–16）</h2>
-
-<p>从这里开始，代码进入 <code>async</code> 世界。<code>_agent_session</code> 是启动的真正流水线，
-它按<strong>装配顺序</strong>产出三样东西：一个 LLM 客户端、一条工具链、一个 <code>AgentLoop</code>。</p>
-
 <div class="node" id="n11">
-  <div class="node-head"><span class="node-no">节点 11</span><h3>resolve_llm()：三元组与缺 key 的早失败</h3></div>
+  <div class="node-head"><span class="node-no">节点 11</span><h3>--chat-only → _chat：不接工具的纯对话分支</h3></div>
   <div class="node-body">
-    <p class="sig">config.py:175-199</p>
-<pre class="code"><code>provider = self.provider
-if provider not in SUPPORTED_PROVIDERS:
-    raise ValueError(f"未知的 LLM_PROVIDER={self.llm_provider!r}，可选值：...")
-
-api_key = getattr(self, f"{provider}_api_key")
-base_url = getattr(self, f"{provider}_base_url")
-model = getattr(self, f"{provider}_model")
-
-if not api_key or not api_key.strip():
-    raise ConfigurationError(f"LLM_PROVIDER={provider} 但未设置 {provider.upper()}_API_KEY，请在 .env 中填写")
-
-return api_key, base_url, model</code></pre>
+    <p class="sig">main.py:853-859、278-338</p>
+<pre class="code"><code>if not include_local and not include_mcp:
+    # --chat-only：纯对话，走异步 provider
+    try:
+        asyncio.run(_chat(settings))
+    except (ConfigurationError, ValueError, NotImplementedError) as exc:
+        print(f"配置错误: {exc}")
+    return</code></pre>
+<pre class="code"><code>async def _chat(settings: Settings) -&gt; None:
+    quota = build_quota(settings)
+    llm = create_llm(settings, quota=quota)
+    history: list[Message] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    print(f"已连接 provider={settings.provider} model={llm.model}，输入 exit 退出。")
+    try:
+        while True:
+            user_input = input("\n你&gt; ").strip()   # EOF/KeyboardInterrupt → break
+            if user_input.lower() in EXIT_WORDS:     break
+            if user_input == RESET_COMMAND:           # /reset
+                history = [{"role": "system", "content": SYSTEM_PROMPT}]
+                quota.reset_session()
+                continue
+            quota.begin_turn()                        # 轮次级配额清零
+            async for event in llm.astream(messages):
+                if isinstance(event, ChatDelta):
+                    print(event.content, end="", flush=True)
+                else:
+                    reply = event.response.content      # 终态事件
+            history.append({"role": "user", "content": user_input})
+            history.append({"role": "assistant", "content": reply or ""})
+    finally:
+        await llm.aclose()
+    print("bye")</code></pre>
     <span class="role">它解决什么</span>
-    <p>用 <code>getattr</code> 按 provider 名动态取三个字段，于是"加一个新厂商"只要在
-    <code>Settings</code> 上加三个字段，不必改任何分支。</p>
-    <p>缺 key 时在<strong>装配阶段</strong>就失败，而不是等到第一次对话——那时用户已经等了很久，
-    才知道自己没配 token。</p>
+    <p>四个模式里只有 <code>--chat-only</code> 会得到 <code>(include_local, include_mcp) = (False, False)</code>，
+    所以这个 if 条件就是 chat-only 的专用出口。它<strong>绕开整条装配流水线</strong>：没有工具链、没有审批库、没有护栏、
+    也没有 <code>AgentLoop</code>——只有一个自己写的小 while 循环和裸的 <code>llm.astream</code>。</p>
+    <p>它保留了正式会话同款的两个约束：配额（<code>quota.begin_turn()</code> 对轮次级计数清零，会话级保留，
+    超了抛 <code>LLMQuotaExceeded</code>）和 <code>/reset</code>（重置 history 的同时 <code>quota.reset_session()</code>）。
+    provider 是异步上下文里的长连接，所以 <code>finally: await llm.aclose()</code> 放在 <code>asyncio.run</code> 关循环之前。</p>
   </div>
 </div>
 
 <div class="node" id="n12">
-  <div class="node-head"><span class="node-no">节点 12</span><h3>_load_specs()：mcp.json → ServerSpec</h3></div>
+  <div class="node-head"><span class="node-no">节点 12</span><h3>logging 初始化：锚点 ④ 里那 4 行 INFO 从哪来</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:276-296 → mcp/config.py:210-250</p>
-<pre class="code"><code>target = Path(path)
-if not target.is_file():
-    raise RuntimeError(f"MCP 配置文件不存在: {target}")
-
-# utf-8-sig：兼容 Windows 下被编辑器写成带 BOM 的 JSON
-raw_text = target.read_text(encoding="utf-8-sig")
-document = json.loads(raw_text)
-servers = document.get("mcpServers")
-if not servers or not isinstance(servers, Mapping):
-    raise RuntimeError(f"MCP 配置文件缺少非空的 mcpServers 节点: {target}")
-
-for server_name, server_config in servers.items():
-    specs.append(_build_spec(name, server_config))</code></pre>
-    <p class="sig">mcp/config.py:182-207 —— 单个 Server 的规范化</p>
-<pre class="code"><code>_normalize_type(raw.get("type"), server_name)     # 只允许 streamable-http / http
-url = raw.get("url")                                   # 必须是非空字符串
-headers = _parse_headers(raw.get("headers"), server_name)
-headers = {key: _expand_env(value) for key, value in headers.items()}
-profile = _profile_for(server_name)
-return ServerSpec(name=..., url=_expand_env(url.strip()), headers=headers,
-                  prefix=profile["prefix"], api=profile["api"],
-                  dependency=profile["dependency"], max_chars=profile["max_chars"],
-                  enabled=_parse_enabled(raw.get("enabled"), server_name))</code></pre>
+    <p class="sig">main.py:861-864</p>
+<pre class="code"><code>logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+# httpx 的 INFO 日志会把每次请求都打出来，对交互式对话太吵
+for noisy in ("httpx", "httpx2", "httpcore"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)</code></pre>
     <span class="role">它解决什么</span>
-    <p>把一份"什么都能写的" JSON 收敛成<strong>类型严格</strong>的 <code>ServerSpec</code>。
-    四件事必须理解：</p>
+    <p>这两个配置共同决定了你在终端里能看到什么：</p>
     <ul>
-      <li><strong>${VAR} 展开</strong>（<code>_expand_env</code>）：<code>"${LUCKIN_TOKEN}"</code> 用环境变量替换。
-      因为 <code>.env</code> 在 import 期已加载（节点 03），这里能直接拿到 token；
-      未定义的变量<strong>保留原样</strong>，不会静默变成空串——宁可连不上，也别用错 token。</li>
-      <li><strong>画像表</strong>（<code>_profile_for</code>）：已知 Server（<code>my-coffee</code> / <code>mcd-mcp</code>）
-      从表里取前缀、协议族、依赖名、体积上限；未知 Server 走中性默认值，<strong>不报错</strong>——
-      加新 Server 不用改这张表也能先跑起来；</li>
-      <li><strong>enabled 的字符串陷阱</strong>：<code>"false"</code> 这种字符串如果直接 <code>bool(raw)</code>
-      会被判成 True，禁用悄悄失效，所以单独解析；</li>
-      <li><strong>环境变量只能"额外禁用"</strong>（<code>apply_disabled_servers</code>）：
-      <code>MCP_DISABLED_SERVERS</code> 可以把 <code>mcp.json</code> 里启用的 Server 关掉，
-      但没法反过来把 <code>enabled: false</code> 的 Server 打开。</li>
+      <li>把根 logger 开到 <code>INFO</code>，所以 <code>mcp_server_disabled</code>、<code>mcp_connected</code>、
+      <code>mcp_registry_built</code>、<code>toolchain_built</code> 这 4 行（锚点 ④）会打印出来，格式正好是 <code>等级 名字: 消息</code>；</li>
+      <li>把 <code>httpx</code> / <code>httpx2</code> / <code>httpcore</code> 压回 <code>WARNING</code>，否则 MCP 每次 HTTP 请求都会刷一行 INFO，淹没对话。</li>
     </ul>
-    <span class="role">实测</span>
-    <div class="evidence">
-      <div class="evidence-head"><span>配置文件里的禁用开关生效</span><span class="src">uv run order-agent --list-tools</span></div>
-<pre><code>已禁用的 MCP Server（不连接、不注册）：mcd-mcp</code></pre>
+    <p>这是它排在<strong>两个早返回分支之后</strong>的直接后果：<code>--list-tools</code>（节点 10）和
+    <code>--chat-only</code>（节点 11）都在它之前 return，此时根 logger 还是默认的 <code>WARNING</code>，
+    所以这两条路径的日志里的 <code>INFO</code> 全被吞掉——这就是锚点 ③ 比锚点 ④「干净」的原因。</p>
+    <div class="callout gotcha">
+      <span class="label">排障点</span>
+      <p><code>basicConfig</code> 只在根 logger 还没有 handler 时生效。如果以后把 <code>order_agent</code> 当库嵌进别的进程
+      （对方已经配过 logging），这一行会是 no-op，日志格式由宿主决定。</p>
     </div>
-    <p class="sig">mcp.json（项目根）</p>
-<pre class="code"><code>{
-  "mcpServers": {
-    "my-coffee": {
-      "type": "streamable-http",
-      "url": "${LUCKIN_MCP_URL}",
-      "headers": { "Authorization": "Bearer ${LUCKIN_TOKEN}" }
-    },
-    "mcd-mcp": {
-      "type": "streamable-http",
-      "url": "${MCD_MCP_URL}",
-      "headers": { "Authorization": "Bearer ${MCD_TOKEN}" },
-      "enabled": false
-    }
-  }
-}</code></pre>
   </div>
 </div>
 
 <div class="node" id="n13">
-  <div class="node-head"><span class="node-no">节点 13</span><h3>build_quota() + create_llm()：网关包住适配器</h3></div>
+  <div class="node-head"><span class="node-no">节点 13</span><h3>审批落库：SqliteApprovalStore 在进事件循环之前就打开</h3></div>
   <div class="node-body">
-    <p class="sig">llm/factory.py:13-36、75-84</p>
-<pre class="code"><code>active_quota = quota if quota is not None else build_quota(settings)
-
-# deepseek / openai / qwen / ollama 均为 OpenAI 兼容协议
-base = OpenAICompatibleProvider(
-    base_url, api_key, model, timeout=active_quota.retry_policy.timeout_s,
-)
-return RetryingProvider(base, active_quota)</code></pre>
-    <p class="sig">llm/providers/openai_compat.py:57-64 —— 注意：这里不发请求</p>
-<pre class="code"><code>self._client = httpx.AsyncClient(
-    timeout=timeout,
-    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-    transport=transport,
-)</code></pre>
+    <p class="sig">main.py:865-871、458-468；approvals/store.py:165-189、198-237；approvals/schema.sql</p>
+<pre class="code"><code>try:
+    store = SqliteApprovalStore(
+        _resolve_approval_db_path(args.approval_db, settings)
+    )
+except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
+    print(f"运行失败: {exc}")
+    return</code></pre>
+<pre class="code"><code>def _resolve_approval_db_path(args_db: str | None, settings: Settings) -&gt; Path:
+    """按优先级决定审批库路径：命令行 &gt; .env &gt; 项目根 var/approvals.db。"""
+    if args_db:
+        return Path(args_db)
+    configured = (settings.approval_db_path or "").strip()
+    if configured:
+        return Path(configured)
+    return PROJECT_ROOT / "var" / "approvals.db"</code></pre>
+<pre class="code"><code># SqliteApprovalStore.__init__（store.py:165-184）
+if self._path != ":memory:":
+    Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+self._conn = sqlite3.connect(self._path, check_same_thread=False)
+self._conn.row_factory = sqlite3.Row
+with self._lock:
+    if self._path != ":memory:":
+        self._conn.execute("PRAGMA journal_mode=WAL")
+    self._conn.execute("PRAGMA busy_timeout=5000")
+    self._conn.execute("PRAGMA foreign_keys=ON")
+    self._conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+    self._migrate_schema()
+    self._conn.commit()</code></pre>
     <span class="role">它解决什么</span>
-    <p>两层结构：<code>OpenAICompatibleProvider</code> 只负责"发一次请求 + 翻译响应/异常"，
-    <code>RetryingProvider</code> 是<strong>全项目唯一的 LLM 重试决策点</strong>。
-    业务代码拿到的永远是标准 <code>LLMProvider</code> 协议，换厂商只动适配器。</p>
-    <p>构造函数只是<strong>建了一个还没发过请求的 HTTP 客户端</strong>。
-    这就是"启动阶段不碰模型"的技术原因：创建客户端不产生任何网络流量。</p>
-    <p>配额账本也在这一步建好（重试次数 2 / 会话总预算 8 / 退避 0.5s / 总时长 45s / 单次超时 20s；
-    token 上限 4096 输出、60000 上下文、120000 每轮、500000 每会话），
-    它同时被 <code>AgentLoop</code> 和 <code>RetryingProvider</code> 持有——一份账本，两个视角。</p>
+    <p>审批不再是内存里的闭包变量，而是<strong>落盘的记录</strong>：<code>tool_approvals</code> 表里的每一行
+    都走 <code>pending → approved → consumed</code>（或被 <code>rejected</code> / 过期 <code>expired</code>）的状态机，
+    默认 TTL 300 秒，由 <code>runtime</code> 在闸门 6/7 原子消费（节点 21）。打开时要做的三件事：</p>
+    <ol>
+      <li><strong>PRAGMA</strong>：WAL 让读写不互相阻塞（内存库跳过）、<code>busy_timeout=5000</code> 让并发写等 5 秒而不是立即报错、外键约束打开；</li>
+      <li><strong>建表</strong>：<code>executescript(schema.sql)</code>，全是 <code>CREATE ... IF NOT EXISTS</code>，重复启动无副作用；</li>
+      <li><strong>迁移</strong> <code>_migrate_schema()</code>（store.py:198-237）：老库没有 <code>user_id</code> / <code>tenant_id</code> 列就
+      <code>ALTER TABLE ADD COLUMN</code>；再检查 <code>idx_approvals_lookup</code> 的列顺序是否等于
+      <code>(tool_name, args_digest, channel, user_id, tenant_id, trace_id, status)</code>，不等就删了重建——
+      凭证按<strong>身份 + 会话</strong>隔离，同参数凭证不能跨用户、跨租户、跨会话串用。</li>
+    </ol>
+    <div class="callout insight">
+      <span class="label">为什么是 SQLite，什么时候换</span>
+      <p><code>schema.sql</code> 第一行注释写明了定位：SQLite 是开发/教学实现；多进程共享、审计留存、高并发场景建议 PostgreSQL。
+      <code>--approval-db</code> 参数就是留给「换一个库文件」的：比如测试时指向临时文件或 <code>:memory:</code>，
+      不污染项目根的 <code>var/approvals.db</code>。</p>
+    </div>
   </div>
 </div>
 
 <div class="node" id="n14">
-  <div class="node-head"><span class="node-no">节点 14</span><h3>toolchain_session()：连接 MCP，并在整个会话期间保持它活着</h3></div>
+  <div class="node-head"><span class="node-no">节点 14</span><h3>asyncio.run(_agent_session(...)) + finally store.close()：错误分层</h3></div>
   <div class="node-body">
-    <p class="sig">toolchain.py:329-348</p>
-<pre class="code"><code>async with AsyncExitStack() as stack:
-    if include_mcp and specs:
-        try:
-            servers = list(
-                await stack.enter_async_context(connect_servers(specs, connector=connector))
-            )
-        except Exception as exc:
-            if not degrade_on_mcp_failure:
-                raise
-            notice(f"MCP 连接失败：{exc}（本次降级为只用本地工具）")
-    elif include_mcp:
-        notice("没有配置任何 MCP Server，本次只用本地工具。")</code></pre>
-    <p class="sig">mcp/connection.py:69-92 —— 单台 Server 的连接四步</p>
-<pre class="code"><code>http_client = await stack.enter_async_context(
-    create_mcp_http_client(headers=dict(spec.headers))      # ① 带鉴权头的 HTTP 客户端
-)
-read_stream, write_stream = await stack.enter_async_context(
-    streamable_http_client(spec.url, http_client=http_client)  # ② Streamable HTTP 传输
-)
-session = await stack.enter_async_context(ClientSession(read_stream, write_stream))  # ③ MCP 会话
-await session.initialize()                                   # ④ 握手
-tools = tuple((await session.list_tools()).tools)             # ⑤ 拉工具清单
-return DiscoveredServer(spec=spec, client=session, tools=tools)</code></pre>
+    <p class="sig">main.py:873-887</p>
+<pre class="code"><code>try:
+    asyncio.run(
+        _agent_session(
+            settings,
+            toolchain_options,
+            args.mcp_config,
+            store,
+        )
+    )
+except (ConfigurationError, ValueError, NotImplementedError) as exc:
+    print(f"配置错误: {exc}")
+except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
+    print(f"运行失败: {exc}")
+finally:
+    store.close()</code></pre>
     <span class="role">它解决什么</span>
+    <p>这一行把进程带进异步世界，并把整个会话（节点 15–26）包在里面。三处设计值得记住：</p>
     <ul>
-      <li><strong>连接必须活到整轮对话结束</strong>：所以用 <code>AsyncExitStack</code> 把所有资源
-      压进一个栈，<code>async with</code> 退出时按相反顺序统一释放。
-      如果在 <code>connect_servers()</code> 返回后就断开，中途的工具调用必然失败；</li>
-      <li><strong>headers 走自定义 http_client</strong>：MCP SDK 的传输层不直接收 headers，
-      只能自己造客户端传进去——这就是 <code>Authorization: Bearer ${LUCKIN_TOKEN}</code> 生效的地方；</li>
-      <li><strong>单台失败不拖垮全部</strong>：<code>connect_servers</code> 逐台 try，
-      失败只记日志、<code>continue</code>；全部失败才抛 <code>RuntimeError</code>；</li>
-      <li><strong>降级开关</strong>：<code>degrade_on_mcp_failure=include_local</code>——
-      默认模式有本地工具可兜底，所以降级继续；<code>--mcp-only</code> 时没有兜底，
-      直接把错误抛给顶层。</li>
+      <li><strong>一个进程一个事件循环</strong>：<code>asyncio.run</code> 创建循环、跑完协程后<strong>关闭循环</strong>。
+      循环关闭前，<code>_agent_session</code> 里的 <code>async with</code> 已经全部退出（节点 26）——MCP 会话、HTTP 客户端都不能拖到循环关闭之后清理；</li>
+      <li><strong>错误分两层出口</strong>：<code>ConfigurationError / ValueError / NotImplementedError</code> 是可预期的配置问题，
+      打印 <code>配置错误:</code>；其它异常（网络、SDK、协议）打印 <code>运行失败:</code>。两者都<strong>不打印堆栈</strong>——
+      顶层入口替用户兜住一切，堆栈只在代码里排查时才有意义；</li>
+      <li><strong><code>finally: store.close()</code></strong>：不管会话正常退出还是异常退出，数据库连接都关。
+      <code>store</code> 是在 <code>asyncio.run</code> 之<strong>外</strong>创建的，所以关闭也必须在外面。</li>
     </ul>
-    <div class="callout gotcha">
-      <span class="label">真实踩过的坑：CancelledError</span>
-      <p>远端断连时，MCP SDK 抛的是 <code>asyncio.CancelledError</code>，
-      而它<strong>不是</strong> <code>Exception</code> 的子类——只写 <code>except Exception</code> 会漏掉它，
-      一台 Server 抖动就能带崩整个进程。所以 <code>connection.py:131-138</code> 单独捕获它，
-      并用 <code>is_internal_cancellation()</code> 区分"SDK 内部取消"与"用户真的按了 Ctrl+C"。</p>
-    </div>
-    <div class="callout insight">
-      <span class="label">协议前沿（值得知道，但不影响你改代码）</span>
-      <p>MCP 规范 <code>2026-07-28</code> 起把 <code>initialize</code> 握手归为 <strong>legacy</strong> 路径：
-      modern 版本每个请求自带 <code>_meta</code>，不再有握手阶段。
-      本项目调用的 <code>session.initialize()</code> 走的是 legacy 握手，
-      对支持双栈的服务端仍然可用；将来升级 SDK 时这是一处要盯的兼容点。</p>
-    </div>
+    <p>注意层级的对称：<code>store</code> 在这里打开（节点 13），在 <code>_agent_session</code> 内部被注入工具链与 gate（节点 18、21），
+    生命周期比整个事件循环更长。</p>
   </div>
 </div>
 
+<h2 id="stage-d">阶段 D：_agent_session 的装配流水线（节点 15–23）</h2>
+
+<p>进入 <code>asyncio.run</code> 之后，<code>_agent_session</code>（main.py:684-744）按顺序完成：
+解析模型名 → 读 MCP 配置 → 建配额与网关 → 连 MCP 并建工具链 → 建审批 gate → 建护栏 → 装好 <code>AgentLoop</code>。
+这一段里任何一步抛错，都会在节点 14 的两层 <code>except</code> 里变成一句提示。</p>
+
 <div class="node" id="n15">
-  <div class="node-head"><span class="node-no">节点 15</span><h3>build_toolchain()：从"一堆工具"到"一条可对话的工具链"</h3></div>
+  <div class="node-head"><span class="node-no">节点 15</span><h3>resolve_llm()：把配置三元组校验一遍，只取 model 名</h3></div>
   <div class="node-body">
-    <p class="sig">toolchain.py:185-288</p>
-<pre class="code"><code>if discovered:                                   # ① 远端工具 → 注册表
-    mcp_registry, mcp_routes, mcp_healthy = build_registry(discovered, denied_tools=denied_tools)
-    registry = mcp_registry
-    routes.update(mcp_routes)
-    healthy.update(mcp_healthy)
-    candidates.extend(registry.get(name, version) for name, version in mcp_routes.items())
-
-if include_local:                                # ② 本地工具
-    for tool in build_local_tools():
-        if tool.name in routes:
-            logger.warning("工具名冲突，跳过本地工具: %s", tool.name)
-            continue
-        registry.register(tool)
-        routes[tool.name] = tool.version
-        healthy.add(LOCAL_DEPENDENCY)
-        candidates.append(tool)
-
-denied_names = {tool.name for tool in candidates if tool.policy.denied}
-if denied_names:                                # ③ 黑名单摘除
-    routes = {n: v for n, v in routes.items() if n not in denied_names}
-    candidates = [t for t in candidates if t.name not in denied_names]
-
-grants = resolve_grants(candidates, allowlist)  # ④ 权限授予
-final_routes = {n: v for n, v in routes.items() if n in set(grants.mounted_names)}
-enabled = {name: True for name in final_routes}
-
-snapshot = registry.snapshot(final_routes, enabled)      # ⑤ 模型可见的工具快照
-runtime = ToolRuntime(enabled, healthy_dependencies=healthy)  # ⑥ 运行时
-context = ExecutionContext(user_id=..., tenant_id=..., permissions=grants.permissions)</code></pre>
-    <span class="role">⑤ 里的"快照"与⑥ 里的"存引用"是全项目最关键的两个设计</span>
-    <ul>
-      <li><strong>快照只装"该给模型看的"</strong>：被黑名单拉黑的、被白名单摘掉的，根本不进快照。
-      模型看不见的工具，它就不会去调——这比"调了再拒绝"省一轮往返，也更安全；</li>
-      <li><strong>运行时存引用不拷贝</strong>（<code>executor.py:63-69</code>）：
-      <code>ToolRuntime.__init__</code> 明确注释"存引用、不拷贝"，这样运行中关掉某个工具，
-      闸门 3 下一次立刻能拦下（防 TOCTOU）。</li>
-    </ul>
-    <span class="role">远端工具的三个加工步骤</span>
-    <p class="sig">mcp/setup.py:494-519 + normalize.py:42-55</p>
-<pre class="code"><code>name = provider_tool_name(spec.prefix, remote_name)   # coffee_queryShopList
-remote_policy = _policy_for(spec, remote_name)              # 查策略表，查不到按名字推断
-
-policy = ToolPolicy(
-    effect=remote_policy.effect,
-    risk=remote_policy.risk,
-    permission=remote_policy.permission,
-    denied=_is_denied(remote_name, denied_tools),
-    requires_confirmation=remote_policy.requires_confirmation,
-    timeout_s=MCP_TIMEOUT_S,
-    dependencies=(spec.dependency,),
-)
-
-# provider_tool_name：只把非法字符换成下划线，camelCase 原样保留
-safe_prefix = _NAME_SAFE.sub("_", prefix.strip())
-safe_remote = _NAME_SAFE.sub("_", remote_name.strip())
-return f"{safe_prefix}_{safe_remote}"[:MAX_TOOL_NAME_LENGTH]</code></pre>
-    <p><code>_policy_for</code> 的三层兜底值得记住：<strong>策略表命中 → 按名字推断 → fail-closed</strong>。
-    推断不出来就"无权限 + 高风险 + 不可判定副作用 + 强制确认"，宁可麻烦用户也不放行。</p>
-    <span class="role">实测</span>
-    <div class="evidence">
-      <div class="evidence-head"><span>策略表如何变成 --list-tools 的输出</span><span class="src">uv run order-agent --list-tools</span></div>
-<pre><code>  - coffee_queryShopList  permission=coffee:read risk=low effect=read source=mcp [可重试x1]
-  - coffee_previewOrder  permission=coffee:order risk=medium effect=idempotent_write source=mcp [可重试x1]
-  - coffee_createOrder  permission=coffee:order risk=high effect=commit source=mcp [需审批, 需确认]</code></pre>
-    </div>
-    <p class="sig">runtime/policy.py:54-60 —— 重试次数只有这一个来源</p>
-<pre class="code"><code>_MAX_RETRIES_BY_EFFECT: dict[Effect, int] = {
-    "read": 1, "idempotent_write": 1, "write": 0, "commit": 0, "unknown": 0,
-}</code></pre>
-    <p>所以 <code>createOrder</code>（effect=<code>commit</code>）显示"可重试x0"（即没有重试），
-    <code>previewOrder</code>（<code>idempotent_write</code>）才是 x1。
-    <strong>非幂等的写操作永远只执行一次</strong>——重放会重复下单。</p>
+    <p class="sig">main.py:691；config.py:178-207</p>
+<pre class="code"><code># _agent_session 第一行
+_, _, model = settings.resolve_llm()</code></pre>
+<pre class="code"><code>def resolve_llm(self) -&gt; tuple[str, str, str]:
+    provider = self.provider                     # llm_provider.strip().lower()
+    if provider not in SUPPORTED_PROVIDERS:
+        raise ValueError(f"未知的 LLM_PROVIDER={self.llm_provider!r}，...")
+    api_key = getattr(self, f"{provider}_api_key")
+    base_url = getattr(self, f"{provider}_base_url")
+    model = getattr(self, f"{provider}_model")
+    if not api_key or not api_key.strip():
+        raise ConfigurationError(
+            f"LLM_PROVIDER={provider} 但未设置 {provider.upper()}_API_KEY，请在 .env 中填写"
+        )
+    return api_key, base_url, model</code></pre>
+    <span class="role">它解决什么</span>
+    <p><strong>按 provider 动态取字段名</strong>：<code>getattr(self, f"{provider}_api_key")</code>。
+    所以 <code>--provider deepseek</code> 会读 <code>deepseek_api_key</code>，不需要手写 if 分支。</p>
+    <p>这里丢弃了 api_key 与 base_url，只拿 <code>model</code> 传给 <code>AgentLoopOptions</code>（节点 23）；
+    密钥不会出现在 <code>AgentLoop</code> 对象上。校验失败（<code>ValueError</code> / <code>ConfigurationError</code>）直接冒泡到
+    <code>main</code> 的 <code>except</code>，打印一行 <code>配置错误: ...</code>。注意 <code>create_llm</code>（节点 17）内部还会
+    再调一次 <code>resolve_llm()</code>——两次结果一样，只是职责分开：这里要显示与装配，那里要构造客户端。</p>
   </div>
 </div>
 
 <div class="node" id="n16">
-  <div class="node-head"><span class="node-no">节点 16</span><h3>AgentLoop 装配：把模型、工具、策略、闸门接在一起</h3></div>
+  <div class="node-head"><span class="node-no">节点 16</span><h3>_load_specs_or_degrade：读 mcp.json，决定“降级还是退出”</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:427-438 → agent/loop.py:83-140</p>
-<pre class="code"><code>agent = AgentLoop(
-    llm,                    # 模型访问端口
-    chain.snapshot,         # 模型可见的工具快照
-    chain.runtime,          # 工具运行时（八道闸门 + 执行）
-    chain.context,          # 执行上下文（用户、租户、已授予权限）
-    model=model,
-    approver=_make_approver(),    # 高风险工具的人工审批
-    confirmer=_make_confirmer(),   # 不可逆操作的用户确认
-    snapshot_provider=chain.refresh,  # 每轮取最新快照（支持运行中禁用）
-    quota=quota,                   # 会话级配额账本
-    call_retry_budget=settings.agent_call_retry_budget,
-)</code></pre>
+    <p class="sig">main.py:693-695、364-382、341-361；mcp/config.py:210-228、268-287</p>
+<pre class="code"><code>specs = _load_specs_or_degrade(options, mcp_config_path)
+if specs is None:
+    return</code></pre>
+<pre class="code"><code>def _load_specs(config_path: str, disabled_servers: frozenset[str] = frozenset()):
+    try:
+        specs = load_server_specs(config_path)
+    except RuntimeError as exc:
+        raise ConfigurationError(f"MCP 配置错误: {exc}") from exc
+    return apply_disabled_servers(specs, disabled_servers)
+
+def _load_specs_or_degrade(options, mcp_config_path):
+    if not options.include_mcp:
+        return ()                                    # --local-only：根本不读 mcp.json
+    try:
+        return _load_specs(mcp_config_path, options.disabled_servers)
+    except ConfigurationError as exc:
+        if not options.include_local:                # --mcp-only：不降级，直接失败
+            print(f"配置错误: {exc}")
+            return None
+        _notice(f"{exc}（本次降级为只用本地工具）")
+        return ()</code></pre>
     <span class="role">它解决什么</span>
+    <p>三个分支其实只有一条规则：<strong>有没有本地工具可以变成降级</strong>。</p>
     <ul>
-      <li><code>approver</code> 与 <code>confirmer</code> 是<strong>两条独立通道</strong>：
-      前者是系统侧的一次性凭证，后者是用户当场点头。它们都由 <code>_make_gate()</code> 造出来，
-      交互形式相同（<code>y/N</code>），语义不同；</li>
-      <li><code>snapshot_provider=chain.refresh</code> 是一根<strong>热更新线</strong>：
-      每轮对话前都会重新检查 <code>.env</code> 的禁用名单，变了就重建快照，
-      被禁的工具从模型可见范围里消失（已有连接不重连）；</li>
-      <li>构造时会校验模型名：既没显式传 <code>model</code>，客户端又没有 <code>model</code> 属性就直接报错。</li>
+      <li><code>include_mcp=False</code>（<code>--local-only</code>）：直接返回空元组，完全不读 <code>mcp.json</code>；</li>
+      <li>配置合法：返回 <code>ServerSpec</code> 列表。单个 Server 的 <code>${VAR}</code> 在此时展开成环境变量值
+      （<code>_expand_env</code>，mcp/config.py:101-105）；<code>MCP_DISABLED_SERVERS</code> 只能<strong>额外禁用</strong>，
+      不能把配置文件里已禁用（<code>enabled=false</code>）的 Server 重新启用；</li>
+      <li>配置不合法（文件不存在、不是合法 JSON、缺 <code>mcpServers</code>、字段不合法）：
+      <code>--mcp-only</code> 返回 <code>None</code>——外层直接 <code>return</code>；默认模式有本地工具，
+      打一句 <code>[提示] MCP 配置错误: ...（本次降级为只用本地工具）</code> 后返回空元组，继续以本地工具运行。</li>
+    </ul>
+    <p><code>_notice</code>（main.py:235-237）就是 <code>print(f"[提示] {message}")</code>——用 <code>ToolchainOptions.on_notice</code>
+    传进工具链后，<code>toolchain_session</code> 里的连接失败提示也走这同一个口子。</p>
+  </div>
+</div>
+
+<div class="node" id="n17">
+  <div class="node-head"><span class="node-no">节点 17</span><h3>build_quota() + create_llm()：配额账本与带重试的网关</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:698-699；llm/factory.py:13-36、39-87</p>
+<pre class="code"><code>quota = build_quota(settings)
+llm = create_llm(settings, quota=quota)</code></pre>
+<pre class="code"><code>def build_quota(settings: Settings) -&gt; LLMQuota:
+    return LLMQuota(
+        retry_policy=LLMRetryPolicy(
+            max_retries=settings.llm_max_retries,
+            retry_budget=settings.llm_retry_budget,
+            backoff_s=settings.llm_retry_backoff_s,
+            deadline_s=settings.llm_retry_deadline_s,
+            timeout_s=settings.llm_timeout_s,
+        ),
+        token_policy=LLMTokenPolicy(
+            max_tokens=settings.llm_max_tokens,
+            context_tokens=settings.llm_context_tokens,
+            turn_tokens=settings.llm_turn_tokens,
+            session_tokens=settings.llm_session_tokens,
+        ),
+    )
+
+# create_llm 里的关键分支
+api_key, base_url, model = settings.resolve_llm()
+provider = settings.provider
+if provider == "anthropic":
+    raise NotImplementedError("anthropic provider 待实现，需单独适配 messages 格式")
+active_quota = quota if quota is not None else build_quota(settings)
+base = OpenAICompatibleProvider(base_url, api_key, model,
+                                timeout=active_quota.retry_policy.timeout_s)
+return RetryingProvider(base, active_quota)</code></pre>
+    <span class="role">它解决什么</span>
+    <p>这两行造的是“后面的请求要走的东西”，此时<strong>还没有发出任何网络请求</strong>：</p>
+    <ul>
+      <li><code>LLMQuota</code>：同时装两套策略——<strong>重试策略</strong>（次数/预算/退避/截止/超时）与
+      <strong>令牌策略</strong>（单次/上下文/轮次/会话上限）。同一个对象传给 <code>create_llm</code> 和
+      <code>AgentLoopOptions.quota</code>（节点 23），所以网关记账与循环拦阻用的是同一份账本；</li>
+      <li><code>RetryingProvider</code> 包住 <code>OpenAICompatibleProvider</code>：deepseek / openai / qwen / ollama
+      都走 OpenAI 兼容协议；重试与配额拦截都在网关层，<code>complete()</code> 与 <code>astream()</code> 同口径；</li>
+      <li><code>anthropic</code> 在支持列表里但未实现，会抛 <code>NotImplementedError</code>，在节点 14 被归为
+      <code>配置错误: anthropic provider 待实现...</code>。测试里因此很容易用 <code>--provider anthropic</code>
+      验证这一分支。</li>
     </ul>
   </div>
 </div>
 
-<h2 id="stage-e">阶段 E：启动就绪，与退出时的收尾（节点 17–18）</h2>
-
-<div class="node" id="n17">
-  <div class="node-head"><span class="node-no">节点 17</span><h3>_print_banner()：把本次会话的形状告诉用户</h3></div>
+<div class="node" id="n18">
+  <div class="node-head"><span class="node-no">节点 18</span><h3>toolchain_session：注入审批库、读黑名单、连 MCP（失败可降级）</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:332-346、64</p>
-<pre class="code"><code>names = chain.tool_names
-shown = list(names[:BANNER_TOOL_LIMIT])      # BANNER_TOOL_LIMIT = 8
-suffix = " ..." if len(names) &gt; BANNER_TOOL_LIMIT else ""
+    <p class="sig">main.py:701-704；toolchain.py:369-411</p>
+<pre class="code"><code>async with toolchain_session(
+    specs,
+    replace(options, approval_store=approval_store),
+) as chain:
+    ...</code></pre>
+<pre class="code"><code>opts = options or ToolchainOptions()
+notice = opts.on_notice or (lambda _message: None)
+servers: list[DiscoveredServer] = []
+denied_tools = opts.denied_tools
+if denied_tools is None:
+    denied_tools = read_denied_tools(opts.env_path)      # 直接读 .env 文件
+resolved = replace(opts, denied_tools=denied_tools)
 
-print(f"已连接 provider={settings.provider} model={model}")
-print(f"已挂载 {len(names)} 个工具：{', '.join(shown)}{suffix}")
-print(f"已授予权限：{', '.join(sorted(chain.permissions)) or '（无）'}")
-if chain.grants.denied:
-    print(f"因权限白名单被摘除 {len(chain.grants.denied)} 个工具（用 --list-tools 查看完整清单）")
-print("有副作用的操作会先向你确认；输入 exit 退出。")</code></pre>
+async with AsyncExitStack() as stack:
+    if opts.include_mcp and specs:
+        try:
+            servers = list(await stack.enter_async_context(
+                connect_servers(specs, connector=opts.connector)
+            ))
+        except Exception as exc:
+            if not opts.degrade_on_mcp_failure:
+                raise
+            notice(f"MCP 连接失败：{exc}（本次降级为只用本地工具）")
+    elif opts.include_mcp:
+        notice("没有配置任何 MCP Server，本次只用本地工具。")
+    chain = build_toolchain(servers, options=resolved)
+    yield chain</code></pre>
     <span class="role">它解决什么</span>
-    <p>banner 是启动阶段<strong>唯一面向用户的产出</strong>，也是排障时最值钱的一行：
-    它同时告诉你 provider、模型、挂了几个工具、授了哪些权限、被摘了几个。
-    工具超过 8 个只显示前 8 个并加省略号——完整清单用 <code>--list-tools</code>。</p>
-    <span class="role">实测</span>
-    <div class="evidence">
-      <div class="evidence-head"><span>banner 与提示符</span><span class="src">uv run order-agent</span></div>
-<pre><code>已连接 provider=deepseek model=deepseek-v4-flash
-已挂载 10 个工具：coffee_queryShopList, coffee_searchProductForMcp, coffee_switchProduct, coffee_queryProductDetailInfo, coffee_previewOrder, coffee_createOrder, coffee_queryOrderDetailInfo, coffee_cancelOrder ...
-已授予权限：coffee:order, coffee:read, profile:read
-有副作用的操作会先向你确认；输入 exit 退出。
-
-你&gt; </code></pre>
+    <p>这个异步上下文管理器把“连接”和“装配”合成一个只能进一次的门，并把连接活到整个会话结束：</p>
+    <ol>
+      <li><strong>回填两个故意留空的字段</strong>：<code>replace(options, approval_store=approval_store)</code> 是调用方注入审批库（节点 09 里没填）；
+      <code>read_denied_tools(opts.env_path)</code> 在 <code>denied_tools is None</code> 时直接读 <code>.env</code> 文件
+      （不读 <code>os.environ</code>——<code>load_dotenv</code> 只写不删，删行后环境变量里会留旧值）；</li>
+      <li><strong>连接四步都在 <code>AsyncExitStack</code> 里</strong>：<code>connect_servers</code> 是异步上下文管理器，
+      进栈后整个会话期间保持 MCP 会话与 HTTP 客户端存活，退出 <code>async with</code> 时按相反顺序清理（节点 26）；</li>
+      <li><strong>连接失败自动降级</strong>：<code>except Exception</code> 接住整个连接过程的任何异常（包括 SDK 的
+      取消作用域异常组）；<code>degrade_on_mcp_failure = include_local</code>（节点 09）：默认模式降级并给一句提示，
+      <code>--mcp-only</code> 直接 <code>raise</code> → 变成 <code>运行失败: ...</code>；</li>
+      <li><strong>降级后仍会装配</strong>：<code>servers = []</code> 传给 <code>build_toolchain</code>（节点 19），只有本地工具可用。</li>
+    </ol>
+    <div class="callout gotcha">
+      <span class="label">旧笔记里的降级堆栈</span>
+      <p>旧版实测的 <code>mcp_connect_failed server=my-coffee error=Cancelled via cancel scope ...</code>、
+      <code>mcp cleanup failed</code> + <code>httpcore2.ConnectTimeout</code> 异常组，正是这里 <code>except Exception</code>
+      捕获到的 <code>exc</code>；只在日志里出现，终端里用户只看到一句 <code>[提示] MCP 连接失败：...（本次降级为只用本地工具）</code>。</p>
     </div>
   </div>
 </div>
 
-<div class="node" id="n18">
-  <div class="node-head"><span class="node-no">节点 18</span><h3>_repl()：阻塞在 input() —— 启动到此结束</h3></div>
+<div class="node" id="n19">
+  <div class="node-head"><span class="node-no">节点 19</span><h3>build_toolchain：快照 / 运行时 / 上下文，三件套一次性装配</h3></div>
   <div class="node-body">
-    <p class="sig">main.py:349-353</p>
-<pre class="code"><code>async def _repl(agent: AgentLoop) -&gt; None:
-    """跑交互式对话循环。"""
+    <p class="sig">toolchain.py:238-366</p>
+<pre class="code"><code># 1) 远端：已连接的 MCP Server → 注册表（黑名单工具标 denied）
+if discovered:
+    mcp_registry, mcp_routes, mcp_healthy = build_registry(discovered, denied_tools=denied_tools)
+    registry = mcp_registry; routes.update(mcp_routes); healthy.update(mcp_healthy)
+    ...
+# 2) 本地：固定 4 个工具（重名时跳过本地）
+if include_local:
+    for tool in build_local_tools():
+        if tool.name in routes:
+            logger.warning("工具名冲突，跳过本地工具: %s", tool.name)
+            continue
+        if _is_denied_name(tool.name, denied_tools):
+            tool = replace(tool, policy=replace(tool.policy, denied=True))
+        registry.register(tool); routes[tool.name] = tool.version
+        healthy.update(tool.policy.dependencies)
+        candidates.append(tool)
+# 3) 可选本地工具：只读文件 / shell
+if include_fs_tools: extra_local.extend(build_fs_tools(workspace))
+if include_shell:    extra_local.extend(build_shell_tools(workspace=workspace, env_file=env_path))
+...
+# 4) 黑名单摘除：标了 denied 的工具从路由与候选里直接拿掉
+if denied_names:
+    logger.info("toolchain_drop_denied tools=%s", ",".join(sorted(denied_names)))
+    ...
+# 5) 白名单摘除：只把授予了的工具放进最终路由
+grants = resolve_grants(candidates, allowlist)
+final_routes = {name: version for name, version in routes.items() if name in grants.mounted_names}
+enabled = {name: True for name in final_routes}
+snapshot = registry.snapshot(final_routes, enabled)
+runtime = ToolRuntime(enabled, healthy_dependencies=healthy, approval_store=approval_store)
+context = ExecutionContext(
+    user_id=user_id, tenant_id=tenant_id,
+    permissions=grants.permissions,
+    trace_id=trace_id or uuid.uuid4().hex,
+)
+logger.info("toolchain_built mounted=%d denied=%d permissions=%s",
+            len(snapshot.tools), len(grants.denied), ",".join(sorted(grants.permissions)))</code></pre>
+    <span class="role">它解决什么</span>
+    <p>这是启动链路<strong>唯一的产物工厂</strong>：把“模型能看见什么”（快照）、“谁能执行/怎么拦”（运行时）、
+    “以谁的身份执行”（上下文）一次算完，装进一个冻结的 <code>ToolChain</code>。几处要点：</p>
+    <ul>
+      <li><strong>默认挂载 12 个工具</strong>：远端 8 个（<code>coffee_*</code>）+ 本地 4 个（节点 09 提到的两个画像工具
+      + <code>local_transfer</code> + <code>finish_task</code>）；<code>--enable-fs-tools</code> 再加 3 个、
+      <code>--enable-shell</code> 再加 1 个。本地 4 个的来源是 <code>tools/local.py:121-164</code> 的 <code>build_local_tools()</code>；</li>
+      <li><strong>两道摘除别混</strong>：黑名单（<code>MCP_DENIED_TOOLS</code>）先摘一次，白名单（<code>allowlist</code>）再摘一次；
+      前者叫“黑名单摘除”，后者叫“白名单摘除”，两者都让工具从<strong>快照里消失</strong>（模型看不见）；</li>
+      <li><strong>运行时与快照共享同一份 <code>enabled</code> 字典</strong>：<code>ToolChain.refresh()</code> 改开关时两边同时生效；</li>
+      <li><strong>上下文带 <code>trace_id</code></strong>：没传就现场 <code>uuid4().hex</code> 生成一个。后面审批记录的绑定键、
+      审计回放都用它；</li>
+      <li><strong>最后那行日志就是锚点 ④ 的第 4 行</strong>：
+      <code>toolchain_built mounted=12 denied=0 permissions=coffee:order,coffee:read,profile:read,task:finish,transfer:execute</code>。</li>
+    </ul>
+    <div class="callout insight">
+      <span class="label">为什么网关不在这一步拦住“没权限的工具”</span>
+      <p>已经被白名单摘除的工具根本不在 <code>final_routes</code> 里，模型拿到的工具声明里没有它，也就不会去调。
+      运行时的八道闸门（下一课）是退一步的防线：万一模型从旧消息里“翻”出一个已下架的工具名，闸门依然会拦。
+      两者是两层防护，不是重复。</p>
+    </div>
+  </div>
+</div>
+
+<div class="node" id="n20">
+  <div class="node-head"><span class="node-no">节点 20</span><h3>无工具早退：没东西可挂就不进 REPL</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:705-707</p>
+<pre class="code"><code>if not chain.tool_names:
+    print("没有可用的工具，请检查 MCP 配置与权限白名单。")
+    return</code></pre>
+    <span class="role">它解决什么</span>
+    <p>什么时候会落到这里？例如：<code>--mcp-only</code> 但 MCP 全挂且不允许降级（早已在上一步 raise）；
+    或所有工具都被白名单摘除（比如 <code>--allow-permission coffee:read</code> 配一个只有 <code>coffee:order</code>
+    工具的 Server）；或 <code>--local-only --allow-permission coffee:read</code> 把本地工具全摘了。</p>
+    <p>对比节点 16 的降级：<strong>降级</strong>是“远端没了但有本地”，继续跑；这里是“一个都不剩”，退出。
+    注意这个 <code>return</code> 在 <code>try/finally</code> 里：<code>finally</code> 仍会执行 <code>await llm.aclose()</code>，
+    退出 <code>async with</code> 也会关掉 MCP 连接，但函数尾部的 <code>print("bye")</code> <strong>不会打印</strong>（return 直接跳出）。</p>
+  </div>
+</div>
+
+<div class="node" id="n21">
+  <div class="node-head"><span class="node-no">节点 21</span><h3>StoreBackedGate：同一个 gate 兼任 approver 与 confirmer</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:710-711、471-503、385-455；approvals/gate.py:56-176</p>
+<pre class="code"><code>prompt_state = _PromptState()
+gate = _make_store_gate(approval_store, chain, prompt_state)</code></pre>
+<pre class="code"><code># main.py:490-503
+def _make_store_gate(store, chain, prompting=None) -&gt; StoreBackedGate:
+    context = chain.context
+    return StoreBackedGate(
+        store,
+        user_id=context.user_id,
+        tenant_id=context.tenant_id,
+        trace_id=context.trace_id,
+        context_snapshot={
+            "user_id": context.user_id,
+            "tenant_id": context.tenant_id,
+            "permissions": sorted(context.permissions),
+            "trace_id": context.trace_id,
+        },
+        prompter=_make_prompter(prompting if prompting is not None else _PromptState()),
+        decided_by="cli:user",
+    )</code></pre>
+<pre class="code"><code># approvals/gate.py:92-176 （精简）
+def __call__(self, call, tool) -&gt; bool:
+    channels = []
+    if tool.policy.needs_approval:     channels.append("approval")
+    if tool.policy.needs_confirmation: channels.append("confirmation")
+    if not channels:
+        return True
+    digest = args_digest(call.arguments)
+    if "command" in call.arguments:              # shell 工具：先分类
+        result = classify_shell_command(str(call.arguments.get("command", "")))
+        classification, matched_rule = result.classification, result.matched_rule
+    pending_channels = [ch for ch in channels
+                        if self._store.find_consumable(tool_name=tool.name, args_digest=digest,
+                            channel=ch, user_id=self._user_id, tenant_id=self._tenant_id,
+                            trace_id=self._trace_id) is None]
+    if not pending_channels:
+        return True                              # 已有可用凭证，直接放行
+    records = tuple(self._store.request(ApprovalRequest(..., channel=ch, ttl_s=self._ttl_s))
+                    for ch in pending_channels)  # 每个通道写一条 pending
+    if self._prompter is None:
+        raise ApprovalPending(records[0].id, tool.name)   # 异步模式：留给外部批
+    info = GateDecisionInfo(channels=tuple(pending_channels), args_digest=digest,
+                            classification=classification, matched_rule=matched_rule,
+                            records=records)
+    approved = bool(self._prompter(call, tool, info))    # 现场只问一次
+    for record in records:
+        self._store.decide(record.id, approved=approved, decided_by=self._decided_by)
+    return approved</code></pre>
+    <span class="role">它解决什么</span>
+    <p>旧版是 <code>_make_approver</code> / <code>_make_confirmer</code> 两个独立闭包，各问一次；新版只造<strong>一个</strong>
+    <code>StoreBackedGate</code>，在节点 23 同时传给 <code>approver</code> 与 <code>confirmer</code>。为什么能兼容两条通道：</p>
+    <ul>
+      <li><strong>通道由策略派生</strong>：<code>needs_approval → "approval"</code>、<code>needs_confirmation → "confirmation"</code>。
+      <code>local_transfer</code>（<code>commit</code>）两条都要，于是 <code>request</code> 一次写两条 <code>pending</code> 记录，
+      但<strong>交互只发生一次</strong>；</li>
+      <li><strong>凭证绑定身份与会话</strong>：<code>find_consumable</code> 按 <code>(tool_name, args_digest, channel, user_id, tenant_id, trace_id)</code>
+      查已有可用凭证（未过期、已批准、未消费）——前面节点 13 重建的那条七列索引就是为它服务的；</li>
+      <li><strong>现场提示 <code>_make_prompter</code></strong>（main.py:417-455）：标签由通道与分类拼出
+      （高风险操作 / 不可逆操作 / 危险命令），打印工具名、描述、分类命中规则、参数 JSON、
+      <code>参数指纹：{digest[:12]}</code>；危险命令要求输入大写 <code>YES</code>，其余 <code>y/N</code>；</li>
+      <li><strong><code>_PromptState</code> 与 SIGINT 的接力</strong>：提示走 <code>_prompt_input</code>（main.py:394-414），
+      进入时把 <code>prompting.active</code> 置 True；REPL 的 SIGINT 处理器看到这个标志才抛 <code>KeyboardInterrupt</code>
+      把阻塞中的 <code>input</code> 打断（否则 PEP 475 会自动重试）；<code>_prompt_input</code> 捕获后返回空串 → 视为拒绝；</li>
+      <li><strong>异步模式复用同一个类</strong>：<code>prompter=None</code> 时抛 <code>ApprovalPending</code>，把决定权交给远程审批。
+      本次会话里 gate 只负责“签发凭证”，真正的<strong>核销</strong>在运行时闸门 6/7（下一课）。</li>
+    </ul>
+    <div class="callout gotcha">
+      <span class="label">一次审批，两条记录</span>
+      <p>如果你只看到“确认了一下”，但数据库里多了两条行，这是正常的：一条 <code>channel=approval</code>、
+      一条 <code>channel=confirmation</code>，共用同一个 <code>args_digest</code>，<code>decided_by='cli:user'</code>。
+      调试时先看 <code>args_digest</code> 是否一致，再看 <code>expires_at</code>（默认 TTL 300 秒）。</p>
+    </div>
+  </div>
+</div>
+
+<div class="node" id="n22">
+  <div class="node-head"><span class="node-no">节点 22</span><h3>LoopGuard：无进展护栏 + 轮次上限，两层钩子挂给循环</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:712-721；agent/guard.py:40-124；agent/progress.py:388-440</p>
+<pre class="code"><code>guard = LoopGuard(
+    [
+        ProgressGuard(
+            stagnation_window=settings.agent_stagnation_window
+        ),
+        MaxRoundsGuard(),
+    ]
+)</code></pre>
+<pre class="code"><code># agent/guard.py:40-41、82-124 （精简）
+DEFAULT_MAX_ROUNDS = 12
+
+class MaxRoundsGuard:
+    def after_turn(self, report: TurnReport) -&gt; GuardVerdict | None:
+        if not report.will_continue or report.round_no &lt; self._max_rounds:
+            return None
+        return GuardVerdict(action="end", code=CODE_MAX_TURNS_EXCEEDED,
+                            message=f"任务未完成，已达到 {self._max_rounds} 轮上限", completed=False)
+
+class LoopGuard:
+    def after_turn(self, report: TurnReport):     # 按序询问，首个非 None 的裁决生效
+        for policy in self._policies:
+            verdict = policy.after_turn(report)
+            if verdict is not None:
+                return verdict
+        return None
+
+    def finalize(self, result: LoopResult) -&gt; RunOutcome:
+        return finalize_outcome(result)</code></pre>
+    <span class="role">它解决什么</span>
+    <p>护栏是<strong>挂在循环外面的可插拔策略</strong>，循环内核只提供两个钩子（节点 23 传给 <code>AgentLoopOptions</code>）：
+    <code>finish_turn</code> 与 <code>finalize</code>。</p>
+    <ul>
+      <li><strong><code>ProgressGuard</code> 先判</strong>：默认 <code>stagnation_window=2</code>（progress.py:39），
+      配置项 <code>AGENT_STAGNATION_WINDOW</code> 可改。每轮对比多个进展维度：重复动作、文件 digest 变化、
+      测试结果改善、新增可验证事实、计划推进、错误类型变化；连续 N 轮无进展（且弱进展预算用尽）→
+      <code>action="end"</code>, <code>code=NO_PROGRESS</code>；</li>
+      <li><strong><code>MaxRoundsGuard</code> 兜底</strong>：默认 12 轮（<code>DEFAULT_MAX_ROUNDS</code>）。
+      只在“默认调度会继续下一轮”时计数——第 N 轮恰好自然收束不会被误报；</li>
+      <li><strong><code>after_turn</code> 严格按顺序</strong>：无进展护栏先判死循环，轮次上限再兜底；
+      护栏抛异常 <strong>不在</strong> LoopGuard 里吞，而是由 <code>AgentLoop</code> 按 fail-closed 收束为 <code>failed / GUARD_ERROR</code>；</li>
+      <li><strong><code>finalize</code> 是严格模式映射</strong>（guard.py:127-241）：<code>natural</code>（模型自然停）→
+      <code>completed / NATURAL_STOP</code> 但 <code>completed=False</code>；只有 <code>tool_terminate</code>
+      （模型显式调 <code>finish_task</code>，<code>terminal=True</code>）才 <code>completed=True</code> 并带 <code>artifact</code>；
+      <code>policy_stop</code> → 裁决 completed 为真则 completed，否则 <code>stopped</code>；
+      <code>guard_error</code> / <code>length</code> / <code>error</code> → <code>failed</code>；<code>aborted</code> → <code>aborted</code>。</li>
+    </ul>
+    <div class="callout key">
+      <span class="label">“自然停不算完成”</span>
+      <p>模型说一句“好的”并结束回复，并不代表它把任务做完了。严格模式下 <code>natural</code> 的
+      <code>completed</code> 是 <code>False</code>；只有显式调用 <code>finish_task</code>（terminal 工具）才把
+      任务标为完成并携带结果。这就是“完成契约”。</p>
+    </div>
+  </div>
+</div>
+
+<div class="node" id="n23">
+  <div class="node-head"><span class="node-no">节点 23</span><h3>AgentLoop + AgentLoopOptions：把一切装成一个可运行对象</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:722-738；agent/options.py:14-51；agent/loop.py:205-256</p>
+<pre class="code"><code>agent = AgentLoop(
+    llm,
+    chain.snapshot,
+    chain.runtime,
+    chain.context,
+    options=AgentLoopOptions(
+        system_prompt=DEFAULT_SYSTEM_PROMPT,
+        model=model,
+        approver=gate,
+        confirmer=gate,
+        snapshot_provider=chain.refresh,
+        quota=quota,
+        call_retry_budget=settings.agent_call_retry_budget,
+        finish_turn=guard.after_turn,
+        finalize=guard.finalize,
+    ),
+)</code></pre>
+    <p class="sig">agent/loop.py:229-256（精简）</p>
+<pre class="code"><code>opts = options or AgentLoopOptions()
+self._llm = llm
+self._snapshot = snapshot
+self._snapshot_provider = opts.snapshot_provider
+self._runtime = runtime
+self._context = context
+self._system_prompt = opts.system_prompt
+self._quota = opts.quota
+self._finish_turn = opts.finish_turn
+self._finalize_hook = opts.finalize
+self._messages: list[Message] = []
+self._dispatcher = ToolDispatcher(runtime, approver=opts.approver, confirmer=opts.confirmer,
+                                  call_retry_budget=opts.call_retry_budget)
+self._active_controller: AbortController | None = None
+resolved_model = opts.model or getattr(llm, "model", None)
+if not resolved_model:
+    raise ValueError("AgentLoop 需要模型名：...")
+self._model = resolved_model</code></pre>
+    <span class="role">它解决什么</span>
+    <p>九个字段每一个都能在启动链里找到出处：装配完毕，就差一个用户输入。</p>
+    <table class="matrix">
+      <thead><tr><th>选项</th><th>来源</th><th>作用</th></tr></thead>
+      <tbody>
+        <tr><td><code>system_prompt=DEFAULT_SYSTEM_PROMPT</code></td><td>prompts.py:30（BASE + SCENARIO_HINT）</td><td>内核不内置业务提示词，由装配层显式传入</td></tr>
+        <tr><td><code>model=model</code></td><td>节点 15 的 <code>resolve_llm()</code></td><td>缺模型名会在构造时抛 <code>ValueError</code></td></tr>
+        <tr><td><code>approver=gate</code> / <code>confirmer=gate</code></td><td>节点 21</td><td>同一个落库 gate，一次交互双通道</td></tr>
+        <tr><td><code>snapshot_provider=chain.refresh</code></td><td>节点 19 的 <code>ToolChain.refresh</code></td><td>每轮刷新禁用名单：改了 <code>.env</code> 被禁的 Server 工具立刻从模型视野消失</td></tr>
+        <tr><td><code>quota=quota</code></td><td>节点 17 的 <code>build_quota</code></td><td>与网关共用同一份账本</td></tr>
+        <tr><td><code>call_retry_budget</code></td><td><code>AGENT_CALL_RETRY_BUDGET</code></td><td>同一（工具, 参数）在一次会话内最多执行几次</td></tr>
+        <tr><td><code>finish_turn=guard.after_turn</code></td><td>节点 22</td><td>每轮默认调度将继续下一轮时，问护栏是否叫停</td></tr>
+        <tr><td><code>finalize=guard.finalize</code></td><td>节点 22</td><td>把内核 <code>LoopResult</code> 映射为对外 <code>RunOutcome</code></td></tr>
+      </tbody>
+    </table>
+    <p>构造 <code>AgentLoop</code> 本身<strong>不调模型、不执行工具</strong>：只建一个空的 <code>_messages</code>、
+    一个 <code>ToolDispatcher</code>（封装同参重试计数、审批/确认双通道与 runtime 调用）和一个 <code>AbortController</code> 槽位。
+    <code>agent.reset()</code>（loop.py:263-271）会同时清消息、<code>dispatcher.reset()</code>、<code>quota.reset_session()</code>；
+    <code>agent.abort(reason)</code>（loop.py:278-292）线程安全，供 REPL 的信号处理器跨线程调用。</p>
+  </div>
+</div>
+
+<h2 id="stage-e">阶段 E：启动就绪，与退出时的收尾（节点 24–26）</h2>
+
+<div class="node" id="n24">
+  <div class="node-head"><span class="node-no">节点 24</span><h3>_print_banner：锚点 ④ 那四行就是它打的</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:506-520、739；常量 83-89</p>
+<pre class="code"><code>EXIT_WORDS = frozenset({"exit", "quit", "q"})
+RESET_COMMAND = "/reset"
+BANNER_TOOL_LIMIT = 8
+
+def _print_banner(settings: Settings, model: str, chain: ToolChain) -&gt; None:
+    names = chain.tool_names
+    shown = list(names[:BANNER_TOOL_LIMIT])
+    suffix = " ..." if len(names) &gt; BANNER_TOOL_LIMIT else ""
+
+    print(f"已连接 provider={settings.provider} model={model}")
+    print(f"已挂载 {len(names)} 个工具：{', '.join(shown)}{suffix}")
+    print(f"已授予权限：{', '.join(sorted(chain.permissions)) or '（无）'}")
+    if chain.grants.denied:
+        print(
+            f"因权限白名单被摘除 {len(chain.grants.denied)} 个工具"
+            f"（用 --list-tools 查看完整清单）"
+        )
+    print("有副作用的操作会先向你确认；输入 exit 退出。")</code></pre>
+    <span class="role">它解决什么</span>
+    <p>启动链路的“成绩单”：把前 23 个节点的关键产物——provider/model、挂载数、权限集合、是否有被摘除的工具——
+    用四行告诉用户。对照锚点 ④：</p>
+    <div class="evidence">
+      <div class="evidence-head"><span>锚点 ④ 里由 banner 打印的四行</span><span class="src">"exit" | uv run order-agent</span></div>
+<pre><code>已连接 provider=deepseek model=deepseek-v4-flash
+已挂载 12 个工具：coffee_queryShopList, coffee_searchProductForMcp, coffee_switchProduct, coffee_queryProductDetailInfo, coffee_previewOrder, coffee_createOrder, coffee_queryOrderDetailInfo, coffee_cancelOrder ...
+已授予权限：coffee:order, coffee:read, profile:read, task:finish, transfer:execute
+有副作用的操作会先向你确认；输入 exit 退出。</code></pre>
+    </div>
+    <p><code>BANNER_TOOL_LIMIT = 8</code>：工具超过 8 个就只显示前 8 个再加 <code> ...</code>；这只是展示截断，
+    真正传给模型的工具快照仍然是 12 个（完整清单看 <code>--list-tools</code>，节点 10）。
+    它的位置在 <code>AgentLoop</code> 装配之后、<code>await _repl(...)</code> 之前——所以只要看到这四行，
+    说明工具链、gate、护栏、循环全部装配成功。</p>
+  </div>
+</div>
+
+<div class="node" id="n25">
+  <div class="node-head"><span class="node-no">节点 25</span><h3>_repl：装好 SIGINT 处理器，然后停在 input("\n你&gt; ") 上——启动就绪</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:599-681、523-551、554-596、740</p>
+<pre class="code"><code># _repl 里的三段关键代码（精简）
+prev = signal.signal(signal.SIGINT, _make_sigint_handler(
+    agent.abort, lambda: turn_active, lambda: prompting.active))
+
+try:
     while True:
         try:
-            user_input = input("\n你&gt; ").strip()
+            user_input = input("\n你&gt; ").strip()   # ← 启动就绪，阻塞在这里
         except (EOFError, KeyboardInterrupt):
-            print()
-            break</code></pre>
+            print(); break
+        if user_input.lower() in EXIT_WORDS:  break
+        if user_input == RESET_COMMAND:
+            agent.reset(); print("已重置会话。"); continue
+        if not user_input: continue
+        turn_active = True
+        printer = _StreamPrinter()
+        try:
+            outcome = await agent.run(user_input, on_event=printer.on_event)
+        except (EOFError, KeyboardInterrupt):
+            print(); break
+        except LLMQuotaExceeded as exc:
+            print(f"配额不足: {exc}（输入 {RESET_COMMAND} 可开启新会话）"); continue
+        except LLMError as exc:
+            print(f"LLM 调用失败: {exc}"); continue
+        except RuntimeError as exc:
+            print(f"运行失败: {exc}"); continue
+        finally:
+            turn_active = False
+        ...  # 按 outcome.status 收束（见下表）
+finally:
+    if installed:
+        signal.signal(signal.SIGINT, previous_handler)   # 恢复原处理器</code></pre>
+<pre class="code"><code># 信号处理器（main.py:543-549）
+def handle_sigint(signum, frame):
+    if is_turn_active():
+        abort("ctrl+c")
+        if is_prompting():
+            raise KeyboardInterrupt
+        return
+    raise KeyboardInterrupt</code></pre>
     <span class="role">它解决什么</span>
-    <p><code>input()</code> 是<strong>阻塞</strong>调用：它把线程停在读标准输入上。
-    在 asyncio 里这意味着事件循环被占住、MCP 的心跳也停了——但这个 CLI 是单线程单会话，
-    本来就只在"等用户说话"时才无事可做，所以这不是问题。</p>
-    <p>退出路径有三条：输入 <code>exit</code>/<code>quit</code>/<code>q</code>；EOF（管道结束）；Ctrl+C。
-    异常统一在 <code>_repl</code> 里转成 <code>break</code>，所以三种退出方式都会走到
-    <code>finally: await llm.aclose()</code>（关 HTTP 客户端），
-    然后退出 <code>async with toolchain_session(...)</code>——<code>AsyncExitStack</code> 关闭 MCP 会话与连接。
-    最后打印 <code>bye</code>。</p>
-    <div class="callout insight">
-      <span class="label">本课的终点</span>
-      <p>到这里，18 个节点全部走完：命令 → import → 配置 → 分流 → 装配 → 工具链 → AgentLoop → banner → 提示符。
-      接下来发生的每一件事都属于<strong>执行阶段</strong>，是下一课的内容。</p>
+    <p>这是整个启动链路的<strong>终点</strong>：本课正文不能再到 input 下面。值得记住的有四件事：</p>
+    <ol>
+      <li><strong>SIGINT 三种语义</strong>（上方代码）：
+      <br>① 轮次进行中（<code>turn_active</code>）且不在审批提示 → <code>abort("ctrl+c")</code>，不抛异常，
+      由 <code>AgentLoop</code> 协作式中止（<code>AbortController</code>）；
+      <br>② 轮次进行中且正在等审批/确认输入（<code>prompting.active</code>）→ 先 <code>abort</code>，
+      再抛 <code>KeyboardInterrupt</code> 打断 <code>input()</code>（PEP 475 会自动重试，不抛就退不出来），
+      <code>_prompt_input</code> 捕获后返回空串 → 视为拒绝；
+      <br>③ 空闲（停在 <code>你&gt; </code>）→ 抛 <code>KeyboardInterrupt</code> → 被第 628 行捕获 → <code>break</code> 退出。</li>
+      <li><strong>_StreamPrinter</strong>（554-596）：事件订阅器。<code>MessageUpdate</code> 打增量文本，
+      行首补 <code>助手&gt; </code>；<code>MessageEnd</code> / <code>MessageDiscarded</code>（且 role 为 assistant）时收行。
+      <code>wrote_any</code> 记录本轮是否已经流式输出过——回复流结束后用它决定是否回退一次性打印。</li>
+      <li><strong><code>/reset</code></strong> → <code>agent.reset()</code>（清消息、清 dispatcher 计数、<code>quota.reset_session()</code>），
+      与 <code>_chat</code> 的 <code>/reset</code> 行为对齐；<code>EXIT_WORDS = {exit, quit, q}</code>。</li>
+      <li><strong>按 <code>RunOutcome.status</code> 收束本轮</strong>：
+      <table class="matrix">
+        <thead><tr><th>status</th><th>REPL 行为</th><th>来源（节点 22）</th></tr></thead>
+        <tbody>
+          <tr><td><code>aborted</code></td><td>打印“本轮已中止（原因），可继续输入。”</td><td><code>aborted / ABORTED</code>（SIGINT）</td></tr>
+          <tr><td><code>stopped</code></td><td>打印 <code>outcome.message</code>（如轮次上限说明）</td><td><code>policy_stop</code>（NO_PROGRESS / MAX_TURNS_EXCEEDED）</td></tr>
+          <tr><td><code>failed</code></td><td>打印 <code>outcome.message</code></td><td><code>guard_error / length / error</code></td></tr>
+          <tr><td><code>completed</code></td><td>不动：流式已经打过了；若 <code>wrote_any</code> 为假则补打 <code>助手&gt; {outcome.text}</code></td><td><code>natural</code> / <code>tool_terminate</code></td></tr>
+        </tbody>
+      </table>
+      注意严格模式：<code>completed</code> 但 <code>completed=False</code>（自然停）也会落入最后一行，
+      所以“模型只说了一句话没调 finish_task”在 REPL 里看起来和正常回复一样，只是结果对象上不算任务完成。</li>
+    </ol>
+    <div class="callout key">
+      <span class="label">启动就绪的精确定义</span>
+      <p>按术语表：<strong>启动就绪</strong> = banner 打印完毕、程序阻塞在 <code>input("\n你&gt; ")</code>（main.py:627）上。
+      锚点 ④ 里 <code>你&gt; bye</code> 挤在同一行，是因为管道输入（<code>"exit" | ...</code>）没有回显换行符；
+      交互终端里你按回车后 <code>bye</code> 会另起一行。另外 <code>_repl</code> 在非主线程等无法安装信号处理器时
+      （<code>ValueError/OSError</code>，620-622）会退回默认行为，不阻止启动。</p>
     </div>
   </div>
 </div>
 
-<h2 id="failures">失败分支矩阵：实测出来的三条岔路</h2>
+<div class="node" id="n26">
+  <div class="node-head"><span class="node-no">节点 26</span><h3>退出收尾：恢复信号处理器 → 关 MCP → aclose LLM → bye → store.close()</h3></div>
+  <div class="node-body">
+    <p class="sig">main.py:679-681 → toolchain.py:395 → main.py:741-744 → main.py:886-887</p>
+<pre class="code"><code># 1) _repl finally：恢复进入前的 SIGINT 处理器
+finally:
+    if installed:
+        signal.signal(signal.SIGINT, previous_handler)
 
-<p>同一条命令，因为外部世界不同，会在三个地方走出岔路。下面每一行都是<strong>本机实测</strong>的结果。</p>
+# 2) 离开 async with toolchain_session：AsyncExitStack 按后进先出关闭 MCP 会话与 HTTP 客户端
+async with toolchain_session(specs, replace(options, approval_store=approval_store)) as chain:
+    ...
+
+# 3) _agent_session finally + 收尾输出
+finally:
+    await llm.aclose()
+print("bye")
+
+# 4) asyncio.run 关闭事件循环 → 回到 main 的 finally
+finally:
+    store.close()</code></pre>
+    <span class="role">它解决什么</span>
+    <p>退出顺序不是偶然的，每一层资源都只能在自己仍有效的上下文里关闭：</p>
+    <ol>
+      <li><strong>先恢复信号处理器</strong>：<code>_repl</code> 是临时接管 SIGINT 的人，退出时把原处理器还回去——
+      此时会话还没拆，后面关闭 MCP 的过程中 Ctrl+C 的行为回到系统默认；</li>
+      <li><strong>再关 MCP</strong>：<code>AsyncExitStack</code> 按后进先出执行 <code>connect_servers</code> 的清理，
+      MCP 会话与 httpx2 客户端都必须在事件循环仍存活时关闭；这一步的告警会打 <code>mcp cleanup failed</code>；</li>
+      <li><strong>再关 LLM 客户端</strong>：<code>await llm.aclose()</code> 放在 <code>async with</code> 外面（741-742 的 finally），
+      无论是否提前 return、工具链是否抛出异常，都不会漏关；</li>
+      <li><strong>最后系统输出 <code>bye</code></strong>（744）：它在 <code>finally</code> 之后；若在节点 20 提前 return，则不会走到这里；</li>
+      <li><strong>回到同步世界</strong>：<code>asyncio.run</code> 关闭事件循环；<code>main</code> 的 <code>finally: store.close()</code>
+      关闭 SQLite 连接——store 是在循环之外创建的，所以也在循环之外关闭。</li>
+    </ol>
+    <p>这就是锚点 ④ 最后那一行 <code>bye</code> 的来历；到此为止，启动链路走完了它的<strong>整个生命周期</strong>：
+    启动是“一条竖线”，退出是把竖线上的资源按相反方向拆掉。</p>
+  </div>
+</div>
+
+<h2 id="failures">失败分支矩阵：看到什么提示，就知道卡在哪</h2>
+
+<p>启动链路上的异常最终只以三种形式出现在终端：<code>配置错误: ...</code>、<code>运行失败: ...</code>、
+<code>[提示] ...</code>。前两种直接结束进程，第三种不改变流程走向。对照这张表定位：</p>
 
 <table class="matrix">
-  <thead>
-    <tr><th>岔路</th><th>触发条件</th><th>代码位置</th><th>用户看到什么</th></tr>
-  </thead>
+  <thead><tr><th>场景</th><th>触发点（file:line）</th><th>终端输出</th><th>结果</th></tr></thead>
   <tbody>
     <tr>
-      <td>MCP 全部连不上</td>
-      <td>网络不通 / token 失效 / 远端超时</td>
-      <td>connection.py:146-149 → toolchain.py:342-345</td>
-      <td><code>[提示] MCP 连接失败：…（本次降级为只用本地工具）</code>，随后只挂载 2 个本地工具，程序照常进入对话</td>
+      <td>未知 provider</td>
+      <td>main.py:409-412 / config.py:191-195</td>
+      <td><code>配置错误: 未知的 provider=...，可选值：...</code></td>
+      <td>结束（节点 07 / 15）</td>
+    </tr>
+    <tr>
+      <td>API Key 缺失</td>
+      <td>config.py:201-205</td>
+      <td><code>配置错误: LLM_PROVIDER=deepseek 但未设置 DEEPSEEK_API_KEY，请在 .env 中填写</code></td>
+      <td>结束（节点 15 / 17）</td>
+    </tr>
+    <tr>
+      <td>provider 未实现（anthropic）</td>
+      <td>llm/factory.py:69-75</td>
+      <td><code>配置错误: anthropic provider 待实现，需单独适配 messages 格式</code></td>
+      <td>结束（节点 17）</td>
     </tr>
     <tr>
       <td>MCP 配置非法</td>
-      <td>mcp.json 不存在 / 缺 mcpServers / type 不支持</td>
-      <td>mcp/config.py:210-250 → main.py:402-406</td>
-      <td>默认模式：提示"降级为只用本地工具"；<code>--mcp-only</code>：打印"配置错误"并退出</td>
+      <td>main.py:341-382</td>
+      <td>默认：<code>[提示] MCP 配置错误: ...（本次降级为只用本地工具）</code><br><code>--mcp-only</code>：<code>配置错误: MCP 配置错误: ...</code></td>
+      <td>默认继续（纯本地）；<code>--mcp-only</code> 结束（节点 16）</td>
     </tr>
     <tr>
-      <td>LLM 配置缺失</td>
-      <td>没配 <code>{PROVIDER}_API_KEY</code></td>
-      <td>config.py:193-197 → main.py:581-582</td>
-      <td><code>配置错误: LLM_PROVIDER=deepseek 但未设置 DEEPSEEK_API_KEY，请在 .env 中填写</code></td>
+      <td>MCP 全部连接失败</td>
+      <td>toolchain.py:396-406</td>
+      <td>默认：<code>[提示] MCP 连接失败：...（本次降级为只用本地工具）</code><br><code>--mcp-only</code>：<code>运行失败: 没有可用的 MCP Server，请检查 MCP 配置文件、token 与网络连通性。</code></td>
+      <td>默认继续（纯本地）；<code>--mcp-only</code> 结束（节点 18）</td>
+    </tr>
+    <tr>
+      <td>审批库打不开</td>
+      <td>main.py:865-871</td>
+      <td><code>运行失败: ...</code>（如目录无权限、文件被占用）</td>
+      <td>结束（节点 13，发生在连 MCP 之前）</td>
+    </tr>
+    <tr>
+      <td>一个工具都没剩下</td>
+      <td>main.py:705-707</td>
+      <td><code>没有可用的工具，请检查 MCP 配置与权限白名单。</code></td>
+      <td>结束（节点 20，不打印 <code>bye</code>）</td>
     </tr>
   </tbody>
 </table>
 
-<div class="callout gotcha">
-  <span class="label">实测到的降级现场（网络抖动时）</span>
-  <p>同一条 <code>--list-tools</code> 命令，第一次跑出现完整异常栈（<code>httpx2.ConnectTimeout</code>
-  → 包装成 <code>CancelledError</code> → SDK 内部取消判定 → 单台跳过 → 全挂抛
-  <code>RuntimeError</code> → 降级），第二次跑就正常挂载 10 个工具。</p>
-  <p>读日志时按这个顺序抓：<code>mcp_connect_failed server=…</code>（哪台挂了）
-  → <code>mcp cleanup failed</code>（清理阶段的异常，被 <code>_QuietAsyncExitStack</code> 吞掉并记日志）
-  → <code>[提示] MCP 连接失败：…</code>（降级生效）。</p>
+<div class="callout insight">
+  <span class="label">读法</span>
+  <p>你不需要背下全部行号：只要先看提示的<strong>前缀</strong>——<code>配置错误:</code> 是“配置不对，改 .env/参数再来”，
+  <code>运行失败:</code> 是“运行环境/网络/存储出了问题，看后面的原因”，<code>[提示]</code> 是“知道了就好，流程继续”。
+  具体行号留给需要改代码时按图索骥。</p>
 </div>
 
 <h2 id="quiz">检索练习</h2>
 
-<p>先合上课本，凭记忆作答。答错就回到对应节点重读——<strong>提取练习比重读更能固化记忆</strong>。</p>
+<p>先合上课件，凭记忆作答；答错时回到对应节点重读一段，再回来重做。题目覆盖 26 个节点里最容易记混的七处。</p>
 
 <div class="quiz"
-     data-question="配置文件 .env 是在什么时候被读进进程的？"
-     data-options="main() 开头第一行|导入 config 模块时|首次调用 get_settings 时|连接 MCP 之前"
+     data-question="`.env` 是什么时候被写进 `os.environ` 的？"
+     data-options="main() 第一行 _guard_console_encoding() 之后|import order_agent.config 模块执行顶层 load_env_file() 时|get_settings() 首次构造 Settings 时|load_server_specs() 读 mcp.json 展开 ${VAR} 时"
      data-answer="1"
-     data-explain="config.py 第 70 行的 load_env_file() 是模块级语句，import 链一旦把 config 拉进来，.env 就已经写进 os.environ 了——早于 main()。"></div>
+     data-explain="import 期副作用：main.py:37 触发包初始化链，最终 import config，config.py:69-70 在模块顶层调用 load_env_file()；main() 还没开始，.env 已在 os.environ 里。"></div>
 
 <div class="quiz"
-     data-question="get_settings() 上的 lru_cache 意味着什么？"
-     data-options="每次调用都重新读 .env|进程内只构造一次 Settings|每次调用都写回 .env|每轮对话后缓存失效"
+     data-question="get_settings() 上的 @lru_cache(maxsize=1) 意味着什么？"
+     data-options="每次调用都重新读取 .env 文件|整个进程只构造一份 Settings，运行中改 .env 不自动更新|只在第一次调用时读 .env，之后每次都重新构造|把 Settings 序列化到磁盘缓存文件"
      data-answer="1"
-     data-explain="lru_cache(maxsize=1) 让 Settings 成为进程内的配置快照：改 .env 不会让它自动更新。"></div>
+     data-explain="配置快照：进程内唯一。只有 MCP_DISABLED_SERVERS 与 MCP_DENIED_TOOLS 走直接读 .env 文件的路径（节点 16、19），其余配置运行期不会变。"></div>
 
 <div class="quiz"
-     data-question="远端 MCP Server 全部连接失败时，默认模式会怎样？"
-     data-options="立即退出并打印配置错误|降级为只用本地工具继续|重试三次后强制退出|自动切到纯对话模式"
+     data-question="默认模式下，如果 MCP 全部连接失败会怎样？"
+     data-options="进程直接打印异常堆栈并退出|进程退出码 1，提示检查网络|打印 [提示] 后降级：丢弃远端工具，只用本地工具继续进入 REPL|不打印任何提示，但工具数为 0"
+     data-answer="2"
+     data-explain="degrade_on_mcp_failure=include_local（节点 09）：默认模式 include_local=True，toolchain.py:396-406 接住异常、调用 notice 并继续 build_toolchain；--mcp-only 则 raise 成“运行失败”。"></div>
+
+<div class="quiz"
+     data-question="默认会话里，AgentLoop 的 approver 与 confirmer 是什么关系？"
+     data-options="两条独立回调，分别询问用户一次|两个不同对象，先问审批再问确认|同一个 StoreBackedGate：一次交互同时满足两条通道|由运行时自动完成，不需要用户参与"
+     data-answer="2"
+     data-explain="main.py:730-731 把同一个 gate 同时传入；StoreBackedGate 按 policy 写两条记录（approval / confirmation），但 _make_prompter 只问一次（节点 21）。"></div>
+
+<div class="quiz"
+     data-question="SqliteApprovalStore 是在什么时候被打开的？"
+     data-options="第一次需要审批的工具调用发生时懒加载|在 main() 里、asyncio.run 之前同步打开|在 toolchain_session 连上 MCP 之后|在 build_toolchain 创建 ToolRuntime 时"
      data-answer="1"
-     data-explain="degrade_on_mcp_failure=include_local，默认模式有本地工具兜底，所以降级继续跑；--mcp-only 时没有兜底才会抛错。"></div>
+     data-explain="main.py:865-871：asyncio.run 之前打开，构造时执行 PRAGMA、schema.sql 与 _migrate_schema()；打不开就打印“运行失败:”并退出。--list-tools 与 --chat-only 不会打开它。"></div>
 
 <div class="quiz"
-     data-question="ToolRuntime 保存 enabled 字典时，为什么存引用而不是拷贝？"
-     data-options="为了节省内存占用空间|为了关工具能立刻生效|为了快照可以被随意改|为了支持并发写入"
+     data-question="finish_task 的 terminal=True 在严格模式映射里意味着什么？"
+     data-options="模型一调用它，进程立即退出|整批工具都成功执行后，它显式宣告任务完成并携带 artifact|调用它时自动跳过剩余闸门检查|失败时会强制重试直到成功"
      data-answer="1"
-     data-explain="存引用让运行中关闭的工具在闸门 3 立刻被拦下（防 TOCTOU），拷贝则会留下旧快照。"></div>
+     data-explain="finalize_outcome 里 tool_terminate → completed=True + artifact（guard.py:161-178）；模型自然停（natural）则是 completed=False，不算任务完成。"></div>
 
 <div class="quiz"
-     data-question="启动就绪时，程序正阻塞在哪一行？"
-     data-options="main() 函数的最后一行|_repl 里的 input 调用处|asyncio.run 的事件循环处|await llm.complete 调用处"
-     data-answer="1"
-     data-explain="_repl 里的 input(&quot;\n你&gt; &quot;) 是阻塞调用，程序停在这里等用户输入——这就是启动链路的终点。"></div>
-
-<div class="quiz"
-     data-question="coffee_createOrder 挂载后，它的自动重试次数是多少？"
-     data-options="0 次，不允许自动重试|1 次，只读类才允许|2 次，与配置项一致|3 次，与会话预算一致"
-     data-answer="0"
-     data-explain="effect=commit 由派生表映射为 max_retries=0：非幂等的提交类操作重放会重复下单。"></div>
+     data-question="启动就绪时，程序正阻塞在哪里？"
+     data-options="main() 里的 asyncio.run(...) 调用处|_agent_session 里的 async with toolchain_session(...) 处|_repl 里的 input 调用处|_StreamPrinter.on_event 的回调里"
+     data-answer="2"
+     data-explain="_repl（main.py:627）阻塞在 input('\n你> ').strip()；此前 SIGINT 处理器已在 611-618 安装好。这就是“启动就绪”的定义。"></div>
 
 <div class="quiz-score" id="quiz-score"></div>
 
 <h2 id="checklist">自测清单 · 下一课</h2>
 
-<h3>自测清单（能口头答出就算过）</h3>
+<h3>自测清单（能口头答出就算过关）</h3>
 <ol>
-  <li>说出 18 个节点的顺序，并指出每个节点的文件归属。</li>
-  <li>解释为什么 <code>.env</code> 在 <code>main()</code> 之前就生效了。</li>
-  <li>解释 <code>include_local</code> 为什么同时决定了"能不能降级"。</li>
-  <li>说出 MCP 工具名 <code>coffee_queryShopList</code> 是怎么拼出来的，以及策略表查不到时会怎样。</li>
-  <li>说出 <code>ToolRuntime</code> 存引用不拷贝的工程理由。</li>
-  <li>指出"新加一个 MCP Server"需要改哪三处（<code>mcp.json</code> / 画像表 / 策略表）。</li>
-  <li>指出"新加一个 CLI 参数"需要改哪两处（<code>_build_parser</code> / <code>main</code> 的分流）。</li>
+  <li>按顺序说出五个阶段的节点编号范围，并说出每个阶段的核心产物（如阶段 D 的产物是“已装配好的 AgentLoop + ToolChain”）。</li>
+  <li>解释 <code>.env</code> 为什么在 <code>main()</code> 第一行之前就已写入 <code>os.environ</code>；说出 import 链上的至少三个模块。</li>
+  <li>解释 <code>include_local</code> / <code>include_mcp</code> / <code>degrade_on_mcp_failure</code> 三者如何决定“降级还是退出”。</li>
+  <li>说出 <code>ToolchainOptions</code> 里两个故意留空的字段，以及它们分别在哪里、以什么方式被填上。</li>
+  <li>解释 <code>StoreBackedGate</code> 为什么一个对象能同时当 approver 与 confirmer；一次交互会写几条审批记录、绑定键是什么。</li>
+  <li>说出 <code>LoopGuard([ProgressGuard, MaxRoundsGuard])</code> 的排列顺序意义，以及 <code>finish_turn</code> / <code>finalize</code> 分别何时被调用。</li>
+  <li>说出严格模式下 <code>natural</code> 与 <code>tool_terminate</code> 在 <code>RunOutcome.completed</code> 上的区别。</li>
+  <li>解释 <code>--list-tools</code> 与 <code>--chat-only</code> 为什么没有 <code>INFO order_agent.*</code> 日志、也不打开审批库。</li>
+  <li>按顺序说出退出时的清理：恢复 SIGINT → 关闭 MCP → <code>llm.aclose()</code> → <code>bye</code> → <code>store.close()</code>。</li>
+  <li>说出“新增一个 CLI 参数”要改哪两处（<code>_build_parser</code> + <code>main</code> 的分流/取值；若流入工具链再加 <code>_build_toolchain_options</code>）。</li>
 </ol>
 
 <div class="callout key">
   <span class="label">下一课的入口已经铺好</span>
-  <p>你已经知道启动阶段产出了什么：一条工具链（10 个工具）、一份工具快照、一套权限、一条 LLM 客户端。
-  下一课从 <code>你&gt; </code> 之后接着走：模型返回 <code>tool_calls</code> →
-  <code>AgentLoop._invoke</code> 取审批与确认 → <code>ToolRuntime</code> 的<strong>八道闸门</strong> →
-  执行 → 结果回填成 tool 消息 → 进入下一轮。</p>
+  <p>你现在已经知道启动阶段产出了什么：一条 12 个工具的 <code>ToolChain</code>（读 12 个工具的快照 / 运行时 / 上下文 / 权限授予），
+  一个落库的 <code>StoreBackedGate</code>，一组 <code>LoopGuard</code> 钩子，以及一个停在 <code>你&gt; </code> 的 <code>AgentLoop</code>。
+  下一课从 <code>你&gt; </code> 之后接着跑：<code>AgentLoop.run</code> 的五个阶段——
+  组装 Context → 流式调模型 → 分发工具调用（审批/确认/预检/重试预算）→ 回填 tool 结果 → 停止控制；
+  其中会真正走到 <code>ToolRuntime._prepare</code> 的八道闸门与闸门 6/7 的凭证原子消费。</p>
 </div>
 
 <h3>主源（建议按这个顺序读）</h3>
 <ol>
-  <li><a href="https://docs.astral.sh/uv/concepts/projects/config/">uv 官方文档：Configuring projects</a> —— entry point 表与可编辑安装（本课节点 01）</li>
-  <li><a href="https://docs.python.org/3/reference/import.html">Python 参考手册：The import system</a> —— import 链与模块缓存（本课节点 03–04）</li>
-  <li><a href="https://docs.python.org/3/library/asyncio-runner.html">Python 文档：asyncio Runners</a> —— <code>asyncio.run</code> 的事件循环语义（本课节点 10）</li>
-  <li><a href="https://docs.python.org/3/library/contextlib.html">Python 文档：contextlib</a> —— <code>asynccontextmanager</code> 与 <code>AsyncExitStack</code>（本课节点 14）</li>
-  <li><a href="https://modelcontextprotocol.io/specification/2026-07-28/basic/lifecycle">MCP 规范：Lifecycle</a> —— 握手与协议版本（本课节点 14 的"协议前沿"）</li>
+  <li><a href="https://docs.astral.sh/uv/concepts/projects/config/">uv 官方文档：Configuring projects</a> —— entry point 表与可编辑安装（本课节点 01）。</li>
+  <li><a href="https://docs.python.org/3/reference/import.html">Python 参考手册：The import system</a> —— import 链与模块缓存（本课节点 03–04）。</li>
+  <li><a href="https://docs.python.org/3/library/asyncio-runner.html">Python 文档：asyncio Runners</a> —— <code>asyncio.run</code> 的事件循环语义（本课节点 14、26）。</li>
+  <li><a href="https://docs.python.org/3/library/contextlib.html">Python 文档：contextlib</a> —— <code>asynccontextmanager</code> 与 <code>AsyncExitStack</code>（本课节点 18、26）。</li>
+  <li><a href="https://modelcontextprotocol.io/specification/2026-07-28/basic/lifecycle">MCP 规范：Lifecycle</a> —— 握手与协议版本（本课节点 18 的“协议前沿”）。</li>
 </ol>
 
 <p class="source-note">
   想深挖某个节点、或想让我把某段调用链再拆细一层，直接问。
-  下一课我们从 <code>AgentLoop.run</code> 进入执行阶段；
   如果你在这一课的自测清单上有任何一条答不上来，先告诉我卡在哪一条，我们回炉。
 </p>
 
@@ -899,7 +1487,6 @@ print("有副作用的操作会先向你确认；输入 exit 退出。")</code><
   <span><a href="../reference/startup-node-map.html">启动节点图（速查表）</a> · <a href="../reference/glossary.html">术语表</a> · <a href="../MISSION.md">MISSION</a></span>
   <span>下一课：用户输入之后 →</span>
 </div>
-
 </main>
 <script src="../assets/quiz.js"></script>
 </body>

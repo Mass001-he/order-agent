@@ -12,17 +12,17 @@
 <div class="kicker">速查表 · 可打印</div>
 <h1>order-agent 启动节点图</h1>
 <p class="lede">
-  从 <code>uv run order-agent</code> 到 <code>你&gt; </code>：18 个节点，一条竖线，每个节点标出<strong>文件:行号</strong>、
+  从 <code>uv run order-agent</code> 到 <code>你&gt; </code>：26 个节点，一条竖线，每个节点标出<strong>文件:行号</strong>、
   <strong>产出</strong>与<strong>失败信号</strong>。打印出来贴在显示器边上。
 </p>
 
 <div class="meta">
-  <span>对应课件：<a href="../lessons/0001-startup-chain-trace.html">第 1 课</a></span>
-  <span>采集环境：mcp 2.3.0 / httpx2 2.18.1 / pydantic 2.14.4 / Python 3.11</span>
-  <span>2026-12-22 实测</span>
+  <span>对应课件：<a href="../lessons/0001-startup-chain-trace.html">第 1 课（2026-12-26 版）</a></span>
+  <span>采集环境：mcp 2.3.0 / httpx2 2.18.1 / pydantic 2.14.4 / Python 3.11.18</span>
+  <span>2026-12-26 实测</span>
 </div>
 
-<h2>一、竖线：18 个节点</h2>
+<h2>一、竖线：26 个节点</h2>
 
 <table class="matrix">
   <thead>
@@ -30,23 +30,31 @@
   </thead>
   <tbody>
     <tr><td>01</td><td>uv 解析项目与项目脚本</td><td>pyproject.toml:21-26</td><td>可执行命令 <code>order-agent</code>；<code>.venv</code> 与锁文件对齐</td><td>命令不存在；os error 32（exe 被占用）</td></tr>
-    <tr><td>02</td><td>控制台脚本调用 <code>main()</code></td><td>main.py:517、587-588</td><td>进程开始执行入口函数</td><td>—</td></tr>
-    <tr><td>03</td><td>import 链 → <code>load_env_file()</code></td><td>config.py:69-70、37-55</td><td><code>os.environ</code> 里已有 <code>.env</code> 的值</td><td>token/URL 仍是占位符（<code>${VAR}</code> 未展开）</td></tr>
-    <tr><td>04</td><td>import 链 → 重依赖</td><td>mcp/connection.py:23-24</td><td>MCP SDK / httpx2 / jsonschema 进内存</td><td>ImportError、依赖版本冲突</td></tr>
-    <tr><td>05</td><td><code>_guard_console_encoding()</code></td><td>main.py:169-183</td><td>stdout/stderr 容错</td><td>—</td></tr>
-    <tr><td>06</td><td>argparse 解析</td><td>main.py:67-140</td><td>四种模式之一</td><td>argparse 报错退出（互斥参数）</td></tr>
-    <tr><td>07</td><td><code>get_settings()</code></td><td>config.py:202-205</td><td>配置快照（进程内唯一）</td><td>pydantic 校验失败</td></tr>
-    <tr><td>08</td><td><code>_apply_overrides()</code></td><td>main.py:143-166</td><td>新的 Settings（不写回 <code>.env</code>）</td><td><code>配置错误: 未知的 provider=…</code></td></tr>
-    <tr><td>09</td><td>模式判定 + 三份输入合并</td><td>main.py:506-514、535-537</td><td><code>include_local/include_mcp</code>、白名单、禁用名单、user_id</td><td>—</td></tr>
-    <tr><td>10</td><td>logging + <code>asyncio.run()</code></td><td>main.py:565-580</td><td>一个事件循环；日志降噪</td><td><code>配置错误</code> / <code>运行失败</code></td></tr>
-    <tr><td>11</td><td><code>resolve_llm()</code></td><td>config.py:175-199</td><td>(api_key, base_url, model)</td><td><code>配置错误: … 未设置 DEEPSEEK_API_KEY</code></td></tr>
-    <tr><td>12</td><td><code>_load_specs()</code></td><td>main.py:276-296；mcp/config.py:210-250</td><td>ServerSpec 列表</td><td><code>MCP 配置错误: …</code> → 降级或退出</td></tr>
-    <tr><td>13</td><td><code>build_quota()</code> + <code>create_llm()</code></td><td>llm/factory.py:13-84</td><td>配额账本 + 网关客户端（尚未发请求）</td><td><code>anthropic provider 待实现</code></td></tr>
-    <tr><td>14</td><td><code>toolchain_session()</code> → 连 MCP</td><td>toolchain.py:329-348；mcp/connection.py:69-150</td><td>已连接的 DiscoveredServer 列表</td><td><code>mcp_connect_failed server=…</code>；<code>mcp cleanup failed</code></td></tr>
-    <tr><td>15</td><td><code>build_toolchain()</code></td><td>toolchain.py:185-288</td><td>ToolChain：快照 / 运行时 / 上下文 / 权限</td><td><code>toolchain_drop_denied tools=…</code>；<code>工具名冲突，跳过本地工具</code></td></tr>
-    <tr><td>16</td><td><code>AgentLoop</code> 装配</td><td>main.py:427-438；agent/loop.py:83-140</td><td>可运行的 AgentLoop</td><td><code>AgentLoop 需要模型名</code></td></tr>
-    <tr><td>17</td><td><code>_print_banner()</code></td><td>main.py:332-346</td><td>provider / 工具数 / 权限概览</td><td><code>没有可用的工具，请检查 MCP 配置与权限白名单</code></td></tr>
-    <tr><td>18</td><td><code>_repl()</code> → <code>input()</code></td><td>main.py:349-353</td><td><strong>启动就绪</strong>，等待用户输入</td><td>—</td></tr>
+    <tr><td>02</td><td>控制台脚本调用 <code>main()</code></td><td>main.py:819-891</td><td>进程开始执行入口函数</td><td>—</td></tr>
+    <tr><td>03</td><td>import 链 → <code>load_env_file()</code></td><td>main.py:37 → agent/__init__.py:46 → agent/loop.py:87 → llm/__init__.py:42 → llm/factory.py:5 → config.py:69-70（37-55）</td><td><code>os.environ</code> 里已有 <code>.env</code> 的值；记录 <code>_ACTIVE_ENV_FILE</code></td><td>token/URL 仍是占位符（<code>${VAR}</code> 未展开）</td></tr>
+    <tr><td>04</td><td>import 链 → 重依赖</td><td>main.py:70-80 → mcp/connection.py:23-24；main.py:48-53 → approvals/store.py:24-28</td><td>MCP SDK / httpx2 / jsonschema / sqlite3 进内存</td><td>ImportError、依赖版本冲突</td></tr>
+    <tr><td>05</td><td><code>_guard_console_encoding()</code></td><td>main.py:218-232、821</td><td>stdout/stderr 容错（<code>errors="replace"</code>）</td><td>—</td></tr>
+    <tr><td>06</td><td>argparse 解析：四种模式与四个新参数</td><td>main.py:92-189（互斥组 115-133；新参数 158-188）</td><td>Namespace：模式、<code>--tenant-id</code> / <code>--enable-shell</code> / <code>--enable-fs-tools</code> / <code>--approval-db</code></td><td>argparse 报错退出（互斥参数）</td></tr>
+    <tr><td>07</td><td><code>get_settings()</code> + <code>_apply_overrides()</code></td><td>config.py:210-213、163-176；main.py:192-215、824-828</td><td>配置快照（进程内唯一）+ 临时覆盖的新 Settings（不写回 <code>.env</code>）</td><td>pydantic 校验失败；<code>配置错误: 未知的 provider=…</code></td></tr>
+    <tr><td>08</td><td><code>--check</code> / <code>--ping</code> 早返回</td><td>main.py:830-834、240-275</td><td>—（不进入装配，不连 MCP）</td><td><code>LLM: FAILED: …</code>（进程仍正常返回）</td></tr>
+    <tr><td>09</td><td><code>_resolve_modes</code> + <code>_build_toolchain_options</code></td><td>main.py:785-793、796-816；toolchain.py:47-94</td><td><code>include_local/include_mcp</code>、<code>ToolchainOptions</code>（故意不填 <code>approval_store</code> 与 <code>denied_tools</code>）</td><td>—</td></tr>
+    <tr><td>10</td><td><code>--list-tools</code> 早返回</td><td>main.py:844-851、747-782</td><td>禁用 Server、挂载清单与派生标记、白名单摘除清单（<code>chain.refresh()</code> 后再打）</td><td><code>配置错误: …</code>；<code>运行失败: …</code></td></tr>
+    <tr><td>11</td><td><code>--chat-only</code> → <code>_chat()</code></td><td>main.py:853-859、278-338</td><td>纯对话循环（配额 <code>begin_turn</code> / 流式 / <code>/reset</code>）</td><td><code>配置错误: …</code>（含 anthropic 待实现）</td></tr>
+    <tr><td>12</td><td>logging 初始化</td><td>main.py:861-864</td><td>根 logger 开到 INFO；httpx/httpx2/httpcore 压 WARNING</td><td>—</td></tr>
+    <tr><td>13</td><td><code>SqliteApprovalStore</code> 打开</td><td>main.py:865-871、458-468；approvals/store.py:165-189、198-237</td><td>审批库连接：WAL / busy_timeout / schema.sql / <code>_migrate_schema()</code></td><td><code>运行失败: …</code>（进程结束）</td></tr>
+    <tr><td>14</td><td><code>asyncio.run(_agent_session(...))</code> + <code>finally store.close()</code></td><td>main.py:873-887</td><td>一个事件循环；会话结束后 store 关闭</td><td><code>配置错误: …</code>；<code>运行失败: …</code></td></tr>
+    <tr><td>15</td><td><code>resolve_llm()</code></td><td>main.py:691；config.py:183-207</td><td><code>(api_key, base_url, model)</code>，此处只取 <code>model</code></td><td><code>配置错误: … 未设置 DEEPSEEK_API_KEY</code></td></tr>
+    <tr><td>16</td><td><code>_load_specs_or_degrade()</code></td><td>main.py:693-695、364-382、341-361；mcp/config.py:210-228、268-287</td><td>ServerSpec 列表（或降级为空元组；<code>--mcp-only</code> 返回 None 结束）</td><td><code>MCP 配置错误: …</code> → 降级或退出</td></tr>
+    <tr><td>17</td><td><code>build_quota()</code> + <code>create_llm()</code></td><td>main.py:698-699；llm/factory.py:13-87</td><td><code>LLMQuota</code> + <code>RetryingProvider(OpenAICompatibleProvider)</code>（尚未发请求）</td><td><code>配置错误: anthropic provider 待实现…</code></td></tr>
+    <tr><td>18</td><td><code>toolchain_session()</code>：注入审批库、读黑名单、连 MCP</td><td>main.py:701-704；toolchain.py:369-411</td><td>已连接的 DiscoveredServer 列表（失败可降级为空）；连接保持到会话结束</td><td><code>mcp_connect_failed server=…</code>；<code>[提示] MCP 连接失败：…</code>；<code>mcp cleanup failed</code></td></tr>
+    <tr><td>19</td><td><code>build_toolchain()</code></td><td>toolchain.py:238-366</td><td>ToolChain：快照 / 运行时（含 <code>approval_store</code>）/ 上下文（<code>trace_id</code>）/ 权限授予</td><td><code>toolchain_drop_denied tools=…</code>；<code>工具名冲突，跳过本地工具</code></td></tr>
+    <tr><td>20</td><td>无工具早退</td><td>main.py:705-707</td><td>—（不建 gate / 护栏 / AgentLoop）</td><td><code>没有可用的工具，请检查 MCP 配置与权限白名单。</code></td></tr>
+    <tr><td>21</td><td><code>StoreBackedGate</code>：同一 gate 兼任 approver / confirmer</td><td>main.py:710-711、471-503、385-455；approvals/gate.py:56-176</td><td>落库审批 gate（凭证绑定 <code>trace_id</code> / <code>user_id</code> / <code>tenant_id</code>）</td><td><code>ApprovalPending</code>（异步模式；CLI 不用）</td></tr>
+    <tr><td>22</td><td><code>LoopGuard([ProgressGuard, MaxRoundsGuard])</code></td><td>main.py:712-721；agent/guard.py:40-124；agent/progress.py:388-440</td><td>护栏对象：<code>finish_turn</code>（after_turn）+ <code>finalize</code>（严格模式映射）</td><td>护栏异常 → <code>failed / GUARD_ERROR</code>（loop 内核 fail-closed）</td></tr>
+    <tr><td>23</td><td><code>AgentLoop</code> + <code>AgentLoopOptions</code> 装配</td><td>main.py:722-738；agent/options.py:14-51；agent/loop.py:205-256</td><td>可运行的 AgentLoop（未发请求、未执行工具）</td><td><code>AgentLoop 需要模型名</code></td></tr>
+    <tr><td>24</td><td><code>_print_banner()</code></td><td>main.py:506-520、739</td><td>provider / 工具数（前 8 个 + …）/ 权限概览 / 摘除提示</td><td>—</td></tr>
+    <tr><td>25</td><td><code>_repl()</code> → <code>input("\n你&gt; ")</code></td><td>main.py:599-681、740</td><td><strong>启动就绪</strong>；SIGINT 处理器已安装；<code>_StreamPrinter</code> 就绪</td><td>—</td></tr>
+    <tr><td>26</td><td>退出收尾</td><td>main.py:679-681 → toolchain.py:395 → main.py:741-744 → main.py:886-887</td><td>恢复 SIGINT → 关 MCP → <code>llm.aclose()</code> → <code>bye</code> → <code>store.close()</code> → 事件循环关闭</td><td><code>mcp cleanup failed</code> 等清理告警</td></tr>
   </tbody>
 </table>
 
@@ -57,26 +65,30 @@
   <tbody>
     <tr><td>A 命令层</td><td>01–02</td><td>命令不存在 / 提示不是内部命令</td><td>看 <code>pyproject.toml</code> 的 <code>[project.scripts]</code></td></tr>
     <tr><td>B import 层</td><td>03–04</td><td>ImportError、缺依赖、配置读不到</td><td>单独 <code>import order_agent.config</code> 看能否拿到 <code>active_env_file()</code></td></tr>
-    <tr><td>C 配置层</td><td>05–09</td><td>提示"配置错误"、模式不对</td><td><code>uv run order-agent --check</code></td></tr>
-    <tr><td>D 装配层</td><td>10–16</td><td>MCP 连不上、工具数量不对、权限不对</td><td><code>uv run order-agent --list-tools</code>，对照 stderr 的 <code>mcp_*</code> 日志</td></tr>
-    <tr><td>E 就绪层</td><td>17–18</td><td>没有 banner / 提示符不出现</td><td>看是否卡在 <code>input()</code> 之前的异常</td></tr>
+    <tr><td>C 配置与分流层</td><td>05–14</td><td><code>配置错误:</code>、模式不对、清单不对、审批库打不开</td><td><code>--check</code> / <code>--list-tools</code>；看 <code>var/approvals.db</code> 是否可写</td></tr>
+    <tr><td>D 装配层</td><td>15–23</td><td>MCP 连不上、工具数/权限不对、审批行为异常</td><td><code>--list-tools</code> 对照 stderr 的 <code>mcp_*</code> 日志；查 <code>.env</code> 的 <code>MCP_DENIED_TOOLS</code> / <code>MCP_DISABLED_SERVERS</code></td></tr>
+    <tr><td>E 就绪与收尾层</td><td>24–26</td><td>没有 banner / 提示符不出现 / 退出不干净</td><td>看是否卡在 <code>input()</code> 之前的异常，或哪个 <code>async with</code> 清理没退出</td></tr>
   </tbody>
 </table>
 
-<h2>三、真实输出存档（2026-12-22）</h2>
+<h2>三、真实输出存档（2026-12-26）</h2>
 
 <div class="evidence">
-  <div class="evidence-head"><span>正常路径</span><span class="src">uv run order-agent</span></div>
-<pre><code>已连接 provider=deepseek model=deepseek-v4-flash
-已挂载 10 个工具：coffee_queryShopList, coffee_searchProductForMcp, coffee_switchProduct, coffee_queryProductDetailInfo, coffee_previewOrder, coffee_createOrder, coffee_queryOrderDetailInfo, coffee_cancelOrder ...
-已授予权限：coffee:order, coffee:read, profile:read
+  <div class="evidence-head"><span>正常路径（默认模式）</span><span class="src">"exit" | uv run order-agent</span></div>
+<pre><code>INFO order_agent.mcp.connection: mcp_server_disabled servers=mcd-mcp
+INFO order_agent.mcp.connection: mcp_connected server=my-coffee tools=8
+INFO order_agent.mcp.setup: mcp_registry_built tools=8 servers=1
+INFO order_agent.toolchain: toolchain_built mounted=12 denied=0 permissions=coffee:order,coffee:read,profile:read,task:finish,transfer:execute
+已连接 provider=deepseek model=deepseek-v4-flash
+已挂载 12 个工具：coffee_queryShopList, coffee_searchProductForMcp, coffee_switchProduct, coffee_queryProductDetailInfo, coffee_previewOrder, coffee_createOrder, coffee_queryOrderDetailInfo, coffee_cancelOrder ...
+已授予权限：coffee:order, coffee:read, profile:read, task:finish, transfer:execute
 有副作用的操作会先向你确认；输入 exit 退出。
 
-你&gt; </code></pre>
+你&gt; bye</code></pre>
 </div>
 
 <div class="evidence">
-  <div class="evidence-head"><span>降级路径</span><span class="src">uv run order-agent --list-tools（网络异常时）</span></div>
+  <div class="evidence-head"><span>降级路径（历史存档 2026-12-22；代码位置 toolchain.py:396-406）</span><span class="src">uv run order-agent --list-tools（网络异常时）</span></div>
 <pre><code>mcp_connect_failed server=my-coffee error=Cancelled via cancel scope ...
 mcp cleanup failed
   + Exception Group Traceback (most recent call last):
@@ -91,10 +103,14 @@ mcp cleanup failed
   - local_get_drink_preference  permission=profile:read risk=low effect=read source=local [可重试x1]</code></pre>
 </div>
 
+<p>说明：降级存档采自 2026-12-22（当时本地只有 2 个画像工具）。按 2026-12-26 的代码，同样降级后应挂载 4 个本地工具
+（多了 <code>local_transfer</code> 与 <code>finish_task</code>）；默认模式下若 MCP 配置非法，节点 16 也会走同一句
+<code>[提示] …（本次降级为只用本地工具）</code>，只是发生在连接之前。</p>
+
 <h2>四、工具清单与策略快照</h2>
 
-<p>下面这张表是 2026-12-22 实测挂载的全部 10 个工具。它同时展示了策略表查表与 <code>effect</code> 派生规则的结果，
-可以直接当作"挂载结果长什么样"的参照。</p>
+<p>下表是 2026-12-26 默认模式实测挂载的 12 个工具（8 个远端 + 4 个本地）。它同时展示策略表查表与
+<code>effect</code> 派生规则的结果，可以直接当作"挂载结果长什么样"的参照。</p>
 
 <table class="matrix">
   <thead><tr><th>工具</th><th>权限</th><th>风险</th><th>副作用</th><th>来源</th><th>派生标记</th></tr></thead>
@@ -109,6 +125,19 @@ mcp cleanup failed
     <tr><td>coffee_createOrder</td><td>coffee:order</td><td>high</td><td>commit</td><td>mcp</td><td>需审批 + 需确认</td></tr>
     <tr><td>local_get_user_location</td><td>profile:read</td><td>low</td><td>read</td><td>local</td><td>可重试 x1</td></tr>
     <tr><td>local_get_drink_preference</td><td>profile:read</td><td>low</td><td>read</td><td>local</td><td>可重试 x1</td></tr>
+    <tr><td>local_transfer</td><td>transfer:execute</td><td>high</td><td>commit</td><td>local</td><td>需审批 + 需确认</td></tr>
+    <tr><td>finish_task</td><td>task:finish</td><td>low</td><td>read</td><td>local</td><td>可重试 x1（<code>terminal=True</code>）</td></tr>
+  </tbody>
+</table>
+
+<h3>可选本地工具（默认不挂，需显式开关）</h3>
+<table class="matrix">
+  <thead><tr><th>工具</th><th>开关</th><th>权限</th><th>风险</th><th>副作用</th><th>派生标记</th></tr></thead>
+  <tbody>
+    <tr><td>local_fs_read</td><td><code>--enable-fs-tools</code></td><td>fs:read</td><td>low</td><td>read</td><td>可重试 x1</td></tr>
+    <tr><td>local_fs_list</td><td><code>--enable-fs-tools</code></td><td>fs:read</td><td>low</td><td>read</td><td>可重试 x1</td></tr>
+    <tr><td>local_fs_grep</td><td><code>--enable-fs-tools</code></td><td>fs:read</td><td>low</td><td>read</td><td>可重试 x1</td></tr>
+    <tr><td>local_shell</td><td><code>--enable-shell</code></td><td>shell:exec</td><td>high</td><td>unknown</td><td>需审批 + 需确认</td></tr>
   </tbody>
 </table>
 
@@ -129,10 +158,14 @@ mcp cleanup failed
 <table class="matrix">
   <thead><tr><th>我要做的事</th><th>要改的文件</th></tr></thead>
   <tbody>
-    <tr><td>加一个 CLI 参数</td><td><code>main.py:_build_parser</code>（声明）+ <code>main.py:main</code>（分流/取值）</td></tr>
+    <tr><td>加一个 CLI 参数</td><td><code>main.py:_build_parser</code>（92-189 声明）+ <code>main.py:main</code>（819-887 分流/取值）；流入工具链再加 <code>_build_toolchain_options</code>（796-816）</td></tr>
     <tr><td>加一个配置项</td><td><code>config.py:Settings</code> 加字段（字段名大写即环境变量名），<code>.env.example</code> 补注释</td></tr>
+    <tr><td>改审批落库 / 凭证状态机</td><td><code>approvals/store.py</code>（<code>request</code> / <code>decide</code> / <code>consume</code> / <code>find_consumable</code>）+ <code>approvals/schema.sql</code> + <code>approvals/gate.py:StoreBackedGate</code></td></tr>
+    <tr><td>改现场审批提示 / 危险命令判定</td><td><code>main.py:_make_prompter</code>（417-455）、<code>_prompt_input</code>（394-414）；命令分类在 <code>approvals/classifier.py</code></td></tr>
+    <tr><td>改护栏（无进展判定 / 轮次上限 / 完成契约）</td><td><code>agent/progress.py:ProgressGuard</code>、<code>agent/guard.py:MaxRoundsGuard</code> / <code>finalize_outcome</code>；装配在 <code>main.py:714-721</code></td></tr>
+    <tr><td>改 REPL / Ctrl+C 行为 / 流式打印</td><td><code>main.py:_repl</code>（599-681）、<code>_make_sigint_handler</code>（523-551）、<code>_StreamPrinter</code>（554-596）</td></tr>
+    <tr><td>加一个本地工具</td><td><code>tools/local.py:build_local_tools</code>（121-164 定义）+ <code>runtime/policy.py</code>（策略字段）；可选工具走 <code>tools/__init__.py:build_fs_tools</code> / <code>tools/shell.py:build_shell_tools</code> 并在 <code>toolchain.py:build_toolchain</code> 加开关</td></tr>
     <tr><td>接一个新的 MCP Server</td><td><code>mcp.json</code>（地址与鉴权）+ <code>mcp/config.py:_SERVER_PROFILES</code>（前缀/协议族/依赖名）+ <code>mcp/setup.py:_TOOL_POLICY</code>（工具策略）</td></tr>
-    <tr><td>加一个本地工具</td><td><code>tools/local.py:build_local_tools</code>（定义）+ <code>runtime/policy.py</code>（策略字段）</td></tr>
     <tr><td>改闸门</td><td><code>runtime/executor.py:_prepare</code>（八道闸门，顺序即短路顺序）</td></tr>
     <tr><td>改权限口径</td><td><code>permissions.py:resolve_grants</code>（授予规则）+ <code>permissions.py:merge_allowlists</code>（合并优先级）</td></tr>
     <tr><td>改 LLM 厂商</td><td><code>llm/providers/</code> 加适配器 + <code>llm/factory.py:create_llm</code> 分支 + <code>config.py:Settings</code> 加三字段</td></tr>
