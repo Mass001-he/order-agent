@@ -144,4 +144,21 @@ class AuditSpool:
             return len(self._items)
 
 
-__all__ = ["AuditSpool"]
+def derive_decision_spool_path(spool_path: Path | None) -> Path | None:
+    """从执行审计 spool 路径派生决策审计 spool 路径（功能点：双审计各自补偿）。
+
+    命名约定归属 audit 模块，避免 CLI 或其他入口复制路径规则。
+
+    Args:
+        spool_path: 执行审计补偿队列路径；None 时返回 None。
+
+    Returns:
+        决策审计补偿队列路径（如 audit.spool.jsonl -> audit.spool.decision.jsonl）。
+    """
+    if spool_path is None:
+        return None
+    resolved = Path(spool_path)
+    return resolved.with_name(f"{resolved.stem}.decision{resolved.suffix}")
+
+
+__all__ = ["AuditSpool", "derive_decision_spool_path"]

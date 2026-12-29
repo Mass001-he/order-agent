@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>速查表：治理 / 审计 / 追踪全景地图</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<main>
+
+<div class="kicker">速查表 · 可打印 · 第 2 单元</div>
+<h1>治理 / 审计 / 追踪 全景地图</h1>
+<p class="lede">
+  第 2 单元所有课件的压缩骨架：三层分工、装配线（file:line）、存储形态、决策点与 span 名称表、三种查询入口。
+  实测数字来自 2026-12-29 的 <code>--local-only --trace-dump</code> 最小会话。
+</p>
+
+<div class="meta">
+  <span>配套课程：<a href="../lessons/0002-what-are-governance-audit-trace.html">第 2 课</a></span>
+  <span>术语表：<a href="glossary.html">GLOSSARY</a></span>
+  <span>实测采集：2026-12-29</span>
+  <span>装配重构核对：2026-12-29（governance.py）</span>
+</div>
+
+<h2>1. 三层分工总表</h2>
+<table class="matrix">
+  <thead><tr><th>层</th><th>回答的问题</th><th>入口</th><th>默认开关</th><th>存储</th><th>失败语义</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>治理</td>
+      <td>模型能看到什么</td>
+      <td><code>runtime/governor.py</code></td>
+      <td>始终生效</td>
+      <td>不落盘：<code>ControlledToolResult</code> 写进 messages</td>
+      <td>fail-closed → <code>RESULT_GOVERNANCE_FAILED</code></td>
+    </tr>
+    <tr>
+      <td>audit</td>
+      <td>事后追责（判断 + 凭证）</td>
+      <td><code>audit/</code></td>
+      <td><code>AUDIT_ENABLED=true</code></td>
+      <td><code>var/audit.db</code>（SQLite 两表，append-only）；失败进 spool</td>
+      <td>高风险/副作用 fail-closed；低风险降级进 spool</td>
+    </tr>
+    <tr>
+      <td>trace</td>
+      <td>过程顺序与耗时</td>
+      <td><code>trace/contracts.py</code></td>
+      <td><code>TRACE_ENABLED=false</code>；<code>--trace-dump</code> 自动开</td>
+      <td>内存 <code>InMemoryTraceSink</code>（≤2048 条）→ 导出 JSON</td>
+      <td>仅告警，不干预主流程</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>2. 装配线（file:line）</h2>
+<p>2026-12-29 重构：装配层从 <code>main.py::_build_governance</code> 迁到 <code>governance.py::build_governance</code>，
+返回值由 4 元组改为 <code>GovernanceStack</code>；<code>main.py</code> 行号整体前移（1101 → 980 行）。</p>
+<table>
+  <thead><tr><th>步骤</th><th>位置</th><th>做了什么</th></tr></thead>
+  <tbody>
+    <tr><td>组合根（装配）</td><td><code>governance.py:120-188</code>（import <code>main.py:65</code>，调用点 <code>main.py:741</code>）</td><td><code>build_governance(settings, audit_store, spool_path)</code> 返回 <code>GovernanceStack</code></td></tr>
+    <tr><td>GovernanceStack</td><td><code>governance.py:83-117</code>（字段 94-97；flush 99-108；dump_trace 110-117）</td><td>组件访问 + 生命周期收尾收拢；导出走 <code>export_trace_dump</code>（governance.py:52-80）</td></tr>
+    <tr><td>trace_sink</td><td><code>governance.py:148-150</code></td><td><code>InMemoryTraceSink()</code> 若 <code>TRACE_ENABLED</code>，否则 <code>NoopTraceSink()</code></td></tr>
+    <tr><td>raw_store</td><td><code>governance.py:151-155</code></td><td><code>InMemoryRawPayloadStore(ttl_s=...)</code> 若 <code>TRACE_RAW_PAYLOAD_ENABLED</code>，否则 None</td></tr>
+    <tr><td>decision_auditor</td><td><code>governance.py:156-162 / 170-174</code></td><td><code>DecisionAuditor(StoreDecisionAuditSink(audit_store), trace_sink, low_risk_degrade=..., spool=...)</code>；决策 spool 路径来自 <code>derive_decision_spool_path</code>（audit/spool.py:147-161）</td></tr>
+    <tr><td>execution_auditor</td><td><code>governance.py:163-168 / 175</code></td><td><code>ExecutionAuditor(StoreExecutionAuditSink(audit_store), trace_sink, raw_store, spool=...)</code></td></tr>
+    <tr><td>ResultGovernor</td><td><code>governance.py:176-182</code>（打包 <code>183-188</code>）</td><td><code>ResultGovernor(default_max_result_chars, default_overflow, redact_enabled, decision_auditor, trace_sink)</code></td></tr>
+    <tr><td>注入工具链</td><td><code>main.py:747-756</code>（字段 752-754）</td><td><code>toolchain_session</code> 收到 <code>stack.decision_auditor / stack.execution_auditor / stack.trace_sink</code></td></tr>
+    <tr><td>注入循环</td><td><code>main.py:779-798</code>（governor 790 / decision_auditor 791 / trace_sink 792）</td><td><code>AgentLoopOptions(governor=stack.governor, decision_auditor=..., trace_sink=...)</code></td></tr>
+    <tr><td>循环持有</td><td><code>loop.py:294-297</code></td><td><code>self._governor = opts.governor or ResultGovernor(...)</code></td></tr>
+    <tr><td>注入分发器</td><td><code>loop.py:300-308</code></td><td><code>ToolDispatcher(..., governor=self._governor, ...)</code></td></tr>
+    <tr><td>治理调用（正常）</td><td><code>tool_dispatch.py:256</code>（调用点 <code>367</code>；取消兜底 <code>354</code>）</td><td><code>self._governor.govern(raw, policy=tool.policy, trace_id=..., user_id=..., tenant_id=..., round_no=...)</code></td></tr>
+    <tr><td>治理调用（参数非法）</td><td><code>loop.py:800</code></td><td><code>self._governor.govern(raw_invalid, policy=None, ...)</code></td></tr>
+    <tr><td>治理主流程</td><td><code>governor.py:270 → 382</code></td><td>契约归一 → 清洗 → 脱敏 → 体积预算 → 信封 → 落证 → span</td></tr>
+    <tr><td>治理落证 / span / 兜底</td><td><code>governor.py:781 / 839 / 885</code></td><td><code>decision_point="result_governance"</code>；<code>SPAN_RESULT_GOVERNANCE</code>；<code>RESULT_GOVERNANCE_FAILED</code></td></tr>
+    <tr><td>写回受控结果</td><td><code>tool_dispatch.py:79</code>（调用点 <code>loop.py:814</code>）</td><td><code>write_tool_results</code> 只接受 <code>ControlledToolResult</code></td></tr>
+    <tr><td>context_write 决策</td><td><code>loop.py:818-833</code></td><td>逐条记录治理前后摘要（raw_digest / controlled_digest）</td></tr>
+    <tr><td>trace_id 创建</td><td><code>loop.py:283</code></td><td><code>context.trace_id or uuid.uuid4().hex</code></td></tr>
+    <tr><td>退出收尾</td><td><code>main.py:802-807</code></td><td><code>stack.flush()</code>（804）+ <code>stack.dump_trace(trace_dump_path)</code>（806）</td></tr>
+  </tbody>
+</table>
+
+<h2>3. 存储形态</h2>
+
+<h3>3.1 audit.db 两张表（audit/schema.sql）</h3>
+<table>
+  <thead><tr><th>表</th><th>主键</th><th>关键列</th><th>索引</th><th>append-only</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><code>audit_decisions</code></td>
+      <td><code>decision_id</code></td>
+      <td>trace_id, round_no, tool_call_id, tool_name, decision_point, actor, verdict, reason_code, args_digest, before_digest, after_digest, policy_ref, approval_ref, created_at, detail_json</td>
+      <td>(trace_id, created_at) / tool_call_id / (decision_point, created_at)</td>
+      <td><code>BEFORE UPDATE/DELETE</code> 触发器 <code>RAISE(ABORT)</code>（schema.sql:77-99）</td>
+    </tr>
+    <tr>
+      <td><code>audit_executions</code></td>
+      <td>(<code>execution_id</code>, <code>phase</code>)</td>
+      <td>decision_id, trace_id, round_no, tool_call_id, tool_name, attempt_no, status, started_at, finished_at, duration_ms, raw_digest, raw_size, error_code, retry_scope, side_effect, raw_ref, detail_json</td>
+      <td>(trace_id, started_at) / decision_id / tool_call_id</td>
+      <td>同上（schema.sql:89-99）</td>
+    </tr>
+  </tbody>
+</table>
+<p>SQLite 打开参数：<code>PRAGMA journal_mode=WAL</code>、<code>busy_timeout=5000</code>（audit/store.py:196-201）。
+一个 <code>execution_id</code> 固定两行：<code>start</code>（status=running）与 <code>end</code>（终态 + 耗时 + raw_size）。</p>
+
+<h3>3.2 补偿队列（spool）</h3>
+<ul>
+  <li>执行审计 spool：<code>&lt;audit_db&gt;.spool.jsonl</code>（如 <code>var/audit.spool.jsonl</code>），路径在 main.py:942-954 生成（950）；决策审计 spool：<code>audit.spool.decision.jsonl</code>，由 <code>derive_decision_spool_path</code>（audit/spool.py:147-161；governance.py:161 调用）派生。</li>
+  <li>每行一条 JSON：<code>{"kind": "decision" | "execution", "payload": {...}}</code>；下次审计操作前与退出时 <code>flush()</code> 按序补写（audit/spool.py:90-133）。</li>
+</ul>
+
+<h3>3.3 trace（trace/contracts.py）</h3>
+<ul>
+  <li><code>NoopTraceSink</code>（默认）→ <code>InMemoryTraceSink</code>（有界 2048 条，满后丢最旧，<code>spans(trace_id=, name=)</code> 可过滤）。</li>
+  <li><code>--trace-dump PATH</code> 导出 JSON：<code>{"span_count": N, "spans": [TraceSpan, ...]}</code>；span 字段：trace_id / name / status / duration_ms / round_no / tool_call_id / decision_id / execution_id / raw_digest / controlled_digest / attributes。</li>
+  <li>如需排障原文：<code>TRACE_RAW_PAYLOAD_ENABLED=true</code> 时由 <code>InMemoryRawPayloadStore</code> 暂存（默认 TTL 300 秒、上限 128 条），execution 表 <code>raw_ref</code> 存 <code>raw://&lt;hex&gt;</code>。</li>
+</ul>
+
+<h2>4. 决策点（DecisionPoint，13 种）</h2>
+<table>
+  <thead><tr><th>decision_point</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>model_tool_call</code></td><td>模型发起工具调用</td></tr>
+    <tr><td><code>argument_validation</code></td><td>参数解析 / 契约校验</td></tr>
+    <tr><td><code>gate_check</code></td><td>八道闸门判定（含禁用 / 依赖 / 中止）</td></tr>
+    <tr><td><code>permission_check</code></td><td>RBAC 权限判定</td></tr>
+    <tr><td><code>business_precheck</code></td><td>业务预检查</td></tr>
+    <tr><td><code>approval_decision</code></td><td>人工审批裁决</td></tr>
+    <tr><td><code>confirmation_decision</code></td><td>用户当场确认裁决</td></tr>
+    <tr><td><code>retry_decision</code></td><td>重试 / 语义重试预算裁决</td></tr>
+    <tr><td><code>result_governance</code></td><td>结果治理关卡（清洗 / 脱敏 / 截断 / 拒收）</td></tr>
+    <tr><td><code>context_write</code></td><td>受控结果写回模型上下文</td></tr>
+    <tr><td><code>context_compaction</code></td><td>上下文预算压缩</td></tr>
+    <tr><td><code>termination</code></td><td>循环终止判定（自然停 / 完成 / 护栏 / 中止）</td></tr>
+    <tr><td><code>deliverable_acceptance</code></td><td>交付物验收（terminal 完成声明）</td></tr>
+  </tbody>
+</table>
+<p>verdict：<code>allow / block / defer / retry / transform / reject / accept / compress</code>（audit/contracts.py:46-55）；actor：<code>model / gate / approval / governance / loop</code>。</p>
+
+<h2>5. span 名称（SPAN_* 常量）</h2>
+<table>
+  <thead><tr><th>常量</th><th>name 值</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td><code>SPAN_AGENT_RUN</code></td><td><code>agent_run</code></td><td>一次 AgentLoop.run() 全程</td></tr>
+    <tr><td><code>SPAN_TURN</code></td><td><code>turn</code></td><td>一轮「LLM + 工具批次」迭代</td></tr>
+    <tr><td><code>SPAN_MODEL_CALL</code></td><td><code>model_call</code></td><td>一次模型流式调用</td></tr>
+    <tr><td><code>SPAN_TOOL_DISPATCH</code></td><td><code>tool_dispatch</code></td><td>一次工具分发（含审批 / 预算 / 预检）</td></tr>
+    <tr><td><code>SPAN_DECISION</code></td><td><code>decision</code></td><td>一次决策审计动作（DecisionAuditor 打点）</td></tr>
+    <tr><td><code>SPAN_RESULT_GOVERNANCE</code></td><td><code>result_governance</code></td><td>一次结果治理关卡</td></tr>
+    <tr><td><code>SPAN_CONTEXT_WRITE</code></td><td><code>context_write</code></td><td>一次受控结果写回上下文</td></tr>
+    <tr><td><code>SPAN_CONTEXT_COMPACTION</code></td><td><code>context_compaction</code></td><td>一次上下文预算压缩</td></tr>
+    <tr><td><code>SPAN_EXECUTION_ATTEMPT</code></td><td><code>execution_attempt</code></td><td>一次工具执行尝试（含重试，start/end 各一条）</td></tr>
+    <tr><td><code>SPAN_TERMINATION</code></td><td><code>termination</code></td><td>一次终止判定（自然停 / 完成 / 护栏 / 中止）</td></tr>
+  </tbody>
+</table>
+
+<h2>6. 查询速查（三种入口）</h2>
+
+<h3>6.1 裸 SQL（标准库 sqlite3；PowerShell 用 here-string 管道）</h3>
+<pre class="code"><code>@'
+import sqlite3
+con = sqlite3.connect("var/audit.db")
+TRACE_ID = "cbc49c80019d42a4a8f670b5da5a5aa3"
+for r in con.execute(
+    "select decision_point, actor, verdict, reason_code, tool_name "
+    "from audit_decisions where trace_id = ? order by created_at, decision_id",
+    (TRACE_ID,),
+):
+    print(r)
+'@ | python -X utf8 -</code></pre>
+
+<p>常用 SQL 模板：</p>
+<pre class="code"><code>-- 按 trace_id 回放决策
+select decision_point, actor, verdict, reason_code, tool_name
+from audit_decisions where trace_id = ? order by created_at, decision_id;
+
+-- 按 trace_id 回放执行（start 在 end 前）
+select execution_id, phase, tool_name, status, raw_size, error_code
+from audit_executions where trace_id = ?
+order by started_at, case when phase = 'start' then 0 else 1 end;
+
+-- 只看治理决策明细
+select decision_id, verdict, reason_code, before_digest, after_digest, detail_json
+from audit_decisions where decision_point = 'result_governance'
+order by created_at desc limit 5;
+
+-- 执行记录绑定到哪条授权决策
+select e.execution_id, e.phase, e.tool_name, e.status,
+       d.decision_point, d.verdict, d.reason_code
+from audit_executions e
+left join audit_decisions d on d.decision_id = e.decision_id
+order by e.started_at;</code></pre>
+
+<h3>6.2 Python API：SqliteAuditStore（audit/store.py）</h3>
+<pre class="code"><code>@'
+from order_agent.audit.store import SqliteAuditStore
+
+store = SqliteAuditStore("var/audit.db")
+try:
+    trace_id = "cbc49c80019d42a4a8f670b5da5a5aa3"
+    for d in store.list_decisions(trace_id=trace_id):
+        print(d.decision_point, d.actor, d.verdict, d.reason_code, d.tool_name)
+    for e in store.list_executions(trace_id=trace_id):
+        print(e.execution_id[:12], e.phase, e.tool_name, e.status)
+    one = store.get_decision("&lt;decision_id&gt;")
+    print(one)
+finally:
+    store.close()
+'@ | uv run python -X utf8 -</code></pre>
+<p>查询方法：<code>get_decision(decision_id)</code>（store.py:232）、<code>list_decisions(trace_id=, tool_call_id=, decision_point=, limit=)</code>（242）、<code>list_executions(trace_id=, tool_call_id=, decision_id=, execution_id=, limit=)</code>（275）。</p>
+
+<h3>6.3 trace dump 过滤</h3>
+<pre class="code"><code>@'
+import json
+d = json.load(open("var/trace-dump.json", encoding="utf-8"))
+print(d["span_count"])
+for s in d["spans"]:
+    if s["name"] == "result_governance":
+        print(s["round_no"], s["status"], s["attributes"])
+'@ | python -X utf8 -</code></pre>
+<p>等价地，程序内可用 <code>InMemoryTraceSink.spans(trace_id=..., name=...)</code>（trace/contracts.py:185）直接过滤。</p>
+
+<h2>7. 环境开关与默认值</h2>
+<table>
+  <thead><tr><th>配置 / 参数</th><th>默认</th><th>出处在哪</th></tr></thead>
+  <tbody>
+    <tr><td><code>AUDIT_ENABLED</code></td><td>true</td><td>config.py:177</td></tr>
+    <tr><td><code>AUDIT_DB_PATH</code></td><td>空 → 项目根 <code>var/audit.db</code></td><td>main.py:487-501</td></tr>
+    <tr><td><code>AUDIT_LOW_RISK_DEGRADE</code></td><td>true</td><td>config.py:181</td></tr>
+    <tr><td><code>TRACE_ENABLED</code></td><td>false（Noop）</td><td>config.py:171</td></tr>
+    <tr><td><code>TRACE_RAW_PAYLOAD_ENABLED</code></td><td>false</td><td>config.py:173</td></tr>
+    <tr><td><code>TRACE_RAW_PAYLOAD_TTL_S</code></td><td>300.0</td><td>config.py:175</td></tr>
+    <tr><td><code>AGENT_RESULT_MAX_CHARS</code></td><td>8000</td><td>config.py:161</td></tr>
+    <tr><td><code>AGENT_RESULT_OVERFLOW</code></td><td>truncate</td><td>config.py:163</td></tr>
+    <tr><td><code>AGENT_REDACT_SENSITIVE</code></td><td>true</td><td>config.py:165</td></tr>
+    <tr><td><code>--trace-dump PATH</code></td><td>给了就自动开 trace</td><td>main.py:894-896</td></tr>
+    <tr><td><code>--audit-db PATH</code> / <code>--approval-db PATH</code></td><td>命令行优先于 .env</td><td>main.py:474-501、main.py:187-204</td></tr>
+  </tbody>
+</table>
+<p>注意：审批记录库 <code>var/approvals.db</code> 与审计库 <code>var/audit.db</code> 是两个库，不要混查。</p>
+
+<h2>8. 2026-12-29 实测快照</h2>
+<p>命令：<code>uv run order-agent --local-only --trace-dump var/trace-dump.json</code>，输入「请查询我所在的城市和区域，以及我的饮品偏好」。</p>
+<ul>
+  <li><code>var/audit.db</code>：<code>audit_decisions</code> 10 行（model_tool_call 2、gate_check 2、result_governance 2、context_write 2、termination 2）＋ <code>audit_executions</code> 4 行（2 execution_id × start/end，end 行 raw_size 71 / 128）。</li>
+  <li><code>var/trace-dump.json</code>：25 条 span（decision 10、execution_attempt 4、result_governance 2、model_call 2、turn 2、termination 2、tool_dispatch 1、context_write 1、agent_run 1）。</li>
+  <li>唯一 trace_id：<code>cbc49c80019d42a4a8f670b5da5a5aa3</code>——决策、执行、span 全部挂在它下面。</li>
+</ul>
+
+<div class="nav-links">
+  <span><a href="../lessons/0002-what-are-governance-audit-trace.html">第 2 课：三层一张图</a></span>
+  <span><a href="glossary.html">术语表</a> · <a href="startup-node-map.html">启动节点图</a></span>
+  <span>速查表 · 打印用</span>
+</div>
+
+</main>
+</body>
+</html>

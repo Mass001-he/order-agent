@@ -24,7 +24,6 @@ from typing import Any
 
 import pytest
 
-from order_agent import main as main_module
 from order_agent.agent import AgentLoop, AgentLoopOptions
 from order_agent.agent.contracts import CODE_LLM_ERROR
 from order_agent.agent.emitter import EventEmitter
@@ -37,9 +36,14 @@ from order_agent.audit.contracts import (
 )
 from order_agent.audit.decision import DecisionAuditor
 from order_agent.audit.execution import ExecutionAuditor
-from order_agent.audit.spool import AuditSpool
+from order_agent.audit.spool import AuditSpool, derive_decision_spool_path
 from order_agent.audit.store import InMemoryAuditStore
 from order_agent.config import Settings
+from order_agent.governance import (
+    GovernanceStack,
+    build_governance,
+    export_trace_dump,
+)
 from order_agent.llm.contracts import (
     ChatDelta,
     ChatResponse,
@@ -1001,8 +1005,8 @@ def test_loop_emit_decision_strict_raises_on_audit_error() -> None:
 # ---------------------------------------------------------------- P1-6 / P1-7 CLI 接线
 
 
-def test_main_export_trace_dump_and_decision_spool_path(tmp_path: Path) -> None:
-    """功能点：--trace-dump 导出内存 span 为 JSON；决策 spool 路径由执行 spool 派生。"""
+def test_export_trace_dump_and_decision_spool_path(tmp_path: Path) -> None:
+    """功能点：导出内存 span 为 JSON；决策 spool 路径由执行 spool 派生。"""
     trace = InMemoryTraceSink()
     trace.span(
         SPAN_DECISION,
@@ -1012,7 +1016,7 @@ def test_main_export_trace_dump_and_decision_spool_path(tmp_path: Path) -> None:
     )
     path = tmp_path / "nested" / "trace.json"
 
-    main_module._export_trace_dump(trace, path)  # noqa: SLF001
+    export_trace_dump(trace, path)
 
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["span_count"] == 1
@@ -1022,29 +1026,34 @@ def test_main_export_trace_dump_and_decision_spool_path(tmp_path: Path) -> None:
 
     # 非内存 trace 落点不导出也不报错
     skipped = tmp_path / "skipped.json"
-    main_module._export_trace_dump(NoopTraceSink(), skipped)  # noqa: SLF001
+    export_trace_dump(NoopTraceSink(), skipped, on_notice=lambda _m: None)
     assert not skipped.exists()
 
-    assert main_module._derive_decision_spool_path(  # noqa: SLF001
+    assert derive_decision_spool_path(
         Path("var/audit.spool.jsonl")
     ) == Path("var/audit.spool.decision.jsonl")
-    assert main_module._derive_decision_spool_path(None) is None  # noqa: SLF001
+    assert derive_decision_spool_path(None) is None
 
 
 def test_build_governance_wires_shared_trace_and_spools(tmp_path: Path) -> None:
-    """功能点：_build_governance 让双审计共享 trace，且各自挂补偿 spool。"""
+    """功能点：build_governance 返回 GovernanceStack，双审计共享 trace 且各自挂补偿 spool。"""
     settings = Settings(trace_enabled=True, audit_low_risk_degrade=True)
-    trace, decision_auditor, execution_auditor, governor = (
-        main_module._build_governance(  # noqa: SLF001
-            settings,
-            InMemoryAuditStore(),
-            spool_path=tmp_path / "audit.spool.jsonl",
-        )
+    stack = build_governance(
+        settings,
+        InMemoryAuditStore(),
+        spool_path=tmp_path / "audit.spool.jsonl",
     )
 
-    assert isinstance(trace, InMemoryTraceSink)
-    assert governor._decision_auditor is decision_auditor  # noqa: SLF001
-    assert decision_auditor._trace is trace  # noqa: SLF001
-    assert execution_auditor._trace is trace  # noqa: SLF001
-    assert decision_auditor._spool is not None  # noqa: SLF001
-    assert execution_auditor._spool is not None  # noqa: SLF001
+    assert isinstance(stack, GovernanceStack)
+    assert isinstance(stack.trace_sink, InMemoryTraceSink)
+    assert stack.governor._decision_auditor is stack.decision_auditor  # noqa: SLF001
+    assert stack.decision_auditor._trace is stack.trace_sink  # noqa: SLF001
+    assert stack.execution_auditor._trace is stack.trace_sink  # noqa: SLF001
+    assert stack.decision_auditor._spool is not None  # noqa: SLF001
+    assert stack.execution_auditor._spool is not None  # noqa: SLF001
+
+    # 生命周期收尾收拢到 GovernanceStack：flush 双审计、导出共享 trace
+    assert stack.flush() == (0, 0)
+    dump_path = tmp_path / "trace.json"
+    stack.dump_trace(dump_path, on_notice=lambda _m: None)
+    assert json.loads(dump_path.read_text(encoding="utf-8"))["span_count"] == 0

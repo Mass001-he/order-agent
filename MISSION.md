@@ -1,22 +1,22 @@
-# Mission: 掌控 order-agent 的启动链路
+# Mission: 掌控 order-agent 的治理、审计与追踪链路
 
 ## Why
-用户正在独立维护 order-agent（基于 MCP 的点单助手）这条产线。真正的产出不是"读懂代码"，而是：下一次要加一个启动参数、换一个 LLM provider、接一个新的 MCP Server，或者线上启动时 MCP 连不上，都能立刻定位到该改哪一行、该看哪条日志。
-启动链路是整条产线的第一段，也是故障最先暴露的地方——它没跑起来，后面的一切都不存在。
+用户正在独立维护 order-agent（基于 MCP 的点单助手）。上一单元已拿下"启动链路"；这一单元要拿下工具调用的"可解释与可追责"：一次工具结果在治理关卡被改写成什么、哪些事实被不可篡改地记进 audit、哪些时序摘要留在 trace，出问题时怎么按一条 trace_id 查回来。
+真正的产出不是"读懂代码"，而是下次要加一条脱敏规则、多记一个审计点、多打一个 span，或者线上模型看到了不该看的东西时，能立刻说出查哪张表、看哪个文件、改哪一行。
 
 ## Success looks like
-- 能在不看代码的情况下，说出 `uv run order-agent` 到"你> "提示符之间的 18 个节点，并指出每个节点归属哪个文件
-- 拿到一段启动日志，能判断卡在 uv 同步 / import 期 / 配置加载 / MCP 握手 / 工具装配 / 事件循环 哪一段
-- 要新增一个 CLI 参数（如 `--dry-run`），能准确说出该在 `_build_parser` 和 `main` 的哪个位置插入，以及它如何影响模式判定
-- 要接一个新的 MCP Server，能说出 mcp.json、ServerSpec 画像表、工具策略表三处各要改什么
+- 能亲手跑一轮带工具的会话，产出 `var/audit.db` 与 `--trace-dump` JSON，并指出治理 / audit / trace 各写了什么、存在哪
+- 能用 SQL 或 `SqliteAuditStore.list_decisions / list_executions` 按 `trace_id` 回放一次调用的全部决策与执行记录
+- 能解读 trace dump 的 span 序列（`SPAN_*` 常量），说出每个 span 的触发点与关键字段
+- 能说出治理关卡 `ResultGovernor.govern()` 的固定步骤与治理三件套（raw / controlled / record），并能定位"加治理规则 / 加审计点 / 加 span"分别该改哪一行
 
 ## Constraints
-- 起点按"从零讲"处理：uv 的 entry point 解析、Python import 期副作用、asyncio.run 与 async contextmanager 的语义都当作新知识讲透
-- 产出偏好：逐行追踪调用链（函数级：签名 → 关键行 → 返回什么 → 解决了什么工程问题），而不是抽象时序图
-- 必须有真实运行输出做锚点：讲到的每个节点都要能在 `--help` / `--check` / `--list-tools` / 默认模式的真实输出里找到对应
-- 本节只覆盖到"程序就绪、等待用户输入"；用户输入后的执行阶段（AgentLoop.run → 工具调用 → 闸门）留到下一节
+- 起点校准：用户自评"三个都糊"，需要从全景图重来，不预设三层分工已懂
+- 此前只在现行代码上跑过 `--check` / `--list-tools`，没有真实 audit / trace 数据 → 每课先实操造数据，再回读代码
+- 产出偏好沿用第 1 课：函数级逐行追踪（file:line）+ 真实运行输出锚点，而非抽象时序图；但课件必须短小（本单元控制在 300–500 行）
+- 术语纪律沿用 [GLOSSARY.md](./GLOSSARY.md)：闸门、策略表、快照等指代不可混用
 
 ## Out of scope
-- AgentLoop.run 之后的完整执行链路（模型如何决定调工具、八道闸门如何拦截、结果如何回填）
-- LLM 重试网关的内部退避算法细节
-- 生产部署（Docker、CI、密钥管理）
+- 启动链路逐节点重讲（见第 1 课）
+- LLM 重试网关、配额账本的内部算法
+- 生产部署与 PostgreSQL 迁移实操（只讲选型理由）

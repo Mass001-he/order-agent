@@ -18,7 +18,7 @@ from .contracts import (
 )
 from .decision import DecisionAuditor
 from .execution import ExecutionAuditor
-from .spool import AuditSpool
+from .spool import AuditSpool, derive_decision_spool_path
 from .store import (
     AuditStore,
     InMemoryAuditStore,
@@ -49,5 +49,6 @@ __all__ = [
     "SqliteAuditStore",
     "StoreDecisionAuditSink",
     "StoreExecutionAuditSink",
+    "derive_decision_spool_path",
     "utc_iso",
 ]

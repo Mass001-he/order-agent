@@ -32,7 +32,7 @@ import signal
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -53,15 +53,7 @@ from .approvals import (
     SqliteApprovalStore,
     StoreBackedGate,
 )
-from .audit import (
-    AuditSpool,
-    AuditStore,
-    DecisionAuditor,
-    ExecutionAuditor,
-    SqliteAuditStore,
-    StoreDecisionAuditSink,
-    StoreExecutionAuditSink,
-)
+from .audit import AuditStore, SqliteAuditStore
 from .config import (
     PROJECT_ROOT,
     SUPPORTED_PROVIDERS,
@@ -70,6 +62,7 @@ from .config import (
     active_env_file,
     get_settings,
 )
+from .governance import build_governance
 from .llm import (
     ChatDelta,
     LLMError,
@@ -87,16 +80,8 @@ from .mcp.config import (
 from .mcp.connection import DEFAULT_CONFIG_PATH
 from .permissions import merge_allowlists
 from .runtime.contracts import ToolCall
-from .runtime.governor import ResultGovernor
 from .runtime.registry import ToolDefinition
 from .toolchain import ToolChain, ToolchainOptions, toolchain_session
-from .trace import (
-    InMemoryRawPayloadStore,
-    InMemoryTraceSink,
-    NoopTraceSink,
-    RawPayloadStore,
-    TraceSink,
-)
 
 # 结束对话的关键词
 EXIT_WORDS = frozenset({"exit", "quit", "q"})
@@ -516,110 +501,6 @@ def _resolve_audit_db_path(
     return PROJECT_ROOT / "var" / "audit.db"
 
 
-def _derive_decision_spool_path(spool_path: Path | None) -> Path | None:
-    """从执行审计 spool 路径派生决策审计 spool 路径（功能点：双审计各自补偿）。
-
-    Args:
-        spool_path: 执行审计补偿队列路径；None 时返回 None。
-
-    Returns:
-        决策审计补偿队列路径（如 audit.spool.jsonl -> audit.spool.decision.jsonl）。
-    """
-    if spool_path is None:
-        return None
-    return spool_path.with_name(f"{spool_path.stem}.decision{spool_path.suffix}")
-
-
-def _export_trace_dump(trace_sink: TraceSink, path: Path) -> None:
-    """把内存 trace span 导出为 JSON 文件（功能点：会话后离线排障）。
-
-    Args:
-        trace_sink: trace 落点；仅 InMemoryTraceSink 可导出。
-        path: 导出文件路径。
-    """
-    if not isinstance(trace_sink, InMemoryTraceSink):
-        _notice("--trace-dump 需要内存 trace 落点（请开启 TRACE_ENABLED），已跳过导出")
-        return
-    spans = [asdict(span) for span in trace_sink.spans()]
-    payload = {"span_count": len(spans), "spans": spans}
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, default=str),
-            encoding="utf-8",
-        )
-    except OSError as exc:  # pragma: no cover - 取决于文件系统
-        _notice(f"trace 导出失败: {exc}")
-        return
-    _notice(f"已导出 {len(spans)} 条 trace span 到 {path}")
-
-
-def _build_governance(
-    settings: Settings,
-    audit_store: AuditStore | None,
-    *,
-    spool_path: Path | None = None,
-) -> tuple[TraceSink, DecisionAuditor, ExecutionAuditor, ResultGovernor]:
-    """装配观测 / 双审计 / 结果治理组件（功能点：v2 治理链路集中接线）。
-
-    装配规则：
-    - trace：TRACE_ENABLED 时用内存落点，否则 NoopTraceSink（默认关）；
-    - 原文暂存：TRACE_RAW_PAYLOAD_ENABLED 时开启带 TTL 的内存原文库；
-    - 决策审计：audit_store 非空时落库（同库分表），否则只打 trace 不落库；
-      低风险降级记录进独立 spool 补偿队列；
-    - 执行审计：只读生命周期落库，写失败进 spool 补偿（本地 JSONL）；
-    - 结果治理：全局默认体积/超限/脱敏来自 Settings，
-      决策审计、执行审计、治理关卡与 AgentLoop 共用同一 trace_sink。
-
-    Args:
-        settings: 全局配置。
-        audit_store: 审计存储；None 表示不落库（AUDIT_ENABLED=false）。
-        spool_path: 执行审计补偿队列的 JSONL 路径；None 时仅内存暂存。
-
-    Returns:
-        (trace_sink, decision_auditor, execution_auditor, governor)。
-
-    Raises:
-        ValueError: 结果治理默认配置非法（如体积上限过小/超限策略非法）。
-    """
-    trace_sink: TraceSink = (
-        InMemoryTraceSink() if settings.trace_enabled else NoopTraceSink()
-    )
-    raw_store: RawPayloadStore | None = (
-        InMemoryRawPayloadStore(ttl_s=settings.trace_raw_payload_ttl_s)
-        if settings.trace_raw_payload_enabled
-        else None
-    )
-    if audit_store is not None:
-        decision_auditor = DecisionAuditor(
-            StoreDecisionAuditSink(audit_store),
-            trace_sink,
-            low_risk_degrade=settings.audit_low_risk_degrade,
-            spool=AuditSpool(_derive_decision_spool_path(spool_path)),
-        )
-        execution_auditor = ExecutionAuditor(
-            StoreExecutionAuditSink(audit_store),
-            trace_sink,
-            raw_store,
-            spool=AuditSpool(spool_path),
-        )
-    else:
-        decision_auditor = DecisionAuditor(
-            None,
-            trace_sink,
-            low_risk_degrade=settings.audit_low_risk_degrade,
-        )
-        execution_auditor = ExecutionAuditor(None, trace_sink, raw_store)
-    governor = ResultGovernor(
-        default_max_result_chars=settings.agent_result_max_chars,
-        default_overflow=settings.agent_result_overflow,  # type: ignore[arg-type]
-        redact_enabled=settings.agent_redact_sensitive,
-        decision_auditor=decision_auditor,
-        trace_sink=trace_sink,
-    )
-    return trace_sink, decision_auditor, execution_auditor, governor
-
-
 def _make_store_gate(
     store: ApprovalStore,
     chain: ToolChain,
@@ -844,10 +725,11 @@ async def _agent_session(
 ) -> None:
     """Agent 模式：挂载工具链并进入交互对话。
 
-    功能点（v2 治理链路接线）：本函数把同一套观测/审计/治理组件
-    同时接到 ToolchainOptions（运行时闸门/执行）与 AgentLoopOptions
-    （模型调用/结果治理/上下文写回/终止判定），共享同一 trace_id；
-    会话退出时 flush 双审计 spool，并在指定 trace_dump_path 时导出 trace。
+    功能点（v2 治理链路接线）：本函数把 build_governance 统一装配的
+    GovernanceStack 同时接到 ToolchainOptions（运行时闸门/执行）与
+    AgentLoopOptions（模型调用/结果治理/上下文写回/终止判定），共享同一
+    trace_id；会话退出时经 stack.flush() 补写双审计 spool，并在指定
+    trace_dump_path 时经 stack.dump_trace() 导出 trace。
     """
     _, _, model = settings.resolve_llm()
 
@@ -856,9 +738,7 @@ async def _agent_session(
         return
 
     # 观测 + 决策/执行双审计 + 结果治理关卡：同一 trace_sink 串起同一条追踪链
-    trace_sink, decision_auditor, execution_auditor, governor = _build_governance(
-        settings, audit_store, spool_path=audit_spool_path
-    )
+    stack = build_governance(settings, audit_store, spool_path=audit_spool_path)
 
     # 全项目只经由 llm/ 层访问模型，不在这里直接碰厂商 SDK
     quota = build_quota(settings)
@@ -869,9 +749,9 @@ async def _agent_session(
             replace(
                 options,
                 approval_store=approval_store,
-                decision_auditor=decision_auditor,
-                execution_auditor=execution_auditor,
-                trace_sink=trace_sink,
+                decision_auditor=stack.decision_auditor,
+                execution_auditor=stack.execution_auditor,
+                trace_sink=stack.trace_sink,
             ),
         ) as chain:
             if not chain.tool_names:
@@ -907,9 +787,9 @@ async def _agent_session(
                     finish_turn=guard.after_turn,
                     finalize=guard.finalize,
                     # 功能点：v2 治理链路装配（结果治理 / 决策审计 / trace / 上下文预算）
-                    governor=governor,
-                    decision_auditor=decision_auditor,
-                    trace_sink=trace_sink,
+                    governor=stack.governor,
+                    decision_auditor=stack.decision_auditor,
+                    trace_sink=stack.trace_sink,
                     context_budget_chars=(
                         settings.agent_context_budget_chars
                         if settings.agent_context_budget_chars > 0
@@ -921,10 +801,9 @@ async def _agent_session(
             await _repl(agent, prompt_state)
     finally:
         # 功能点：退出前 flush 双审计补偿队列（在 audit_store 关闭前补写）
-        decision_auditor.flush()
-        execution_auditor.flush()
+        stack.flush()
         if trace_dump_path is not None:
-            _export_trace_dump(trace_sink, trace_dump_path)
+            stack.dump_trace(trace_dump_path)
         await llm.aclose()
 
     print("bye")

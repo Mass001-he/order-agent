@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>术语表：order-agent 启动链路</title>
+<title>术语表：order-agent</title>
 <link rel="stylesheet" href="../assets/course.css">
 </head>
 <body>
@@ -18,7 +18,7 @@
 
 <div class="meta">
   <span>规范源文件：<a href="../GLOSSARY.md">GLOSSARY.md</a></span>
-  <span>第 1 课引入的词条标"待验证"，检索练习通过后转正</span>
+  <span>各课引入的词条标"待验证"，检索练习通过后转正</span>
 </div>
 
 <h2>运行与入口</h2>
@@ -103,6 +103,58 @@
   <br><span class="file-ref">别叫：二次确认、确认弹窗</span></dd>
 </dl>
 
+<h2>治理 / 审计 / 追踪（第 2 单元）</h2>
+
+<dl>
+  <dt><strong>结果治理关卡 (ResultGovernor)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>把原始工具结果统一治理为受控结果的唯一关卡（<code>runtime/governor.py</code>）。顺序固定：契约归一 → 清洗 → 脱敏 → 体积预算 → 受控信封 → 落证与 trace；异常一律 fail-closed，模型只看到 <code>RESULT_GOVERNANCE_FAILED</code>。
+  <br><span class="file-ref">别叫：过滤器、后处理、结果处理</span></dd>
+
+  <dt><strong>原始工具结果 (RawToolResult)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>未治理的结果形态，只允许作为治理关卡的输入——禁止直接进入模型 Context。
+  <br><span class="file-ref">别叫：工具输出、原始返回</span></dd>
+
+  <dt><strong>受控工具结果 (ControlledToolResult)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>治理后唯一允许写入 messages 与事件广播的形态；<code>content</code> 是 JSON 受控信封（ok 或 error + meta）。
+  <br><span class="file-ref">别叫：治理结果、最终结果</span></dd>
+
+  <dt><strong>治理三件套 (GovernedResult)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>一次治理的完整产出：<code>raw</code>（控制面）/ <code>controlled</code>（数据面，进模型 Context）/ <code>record</code>（审计事实源）。
+  <br><span class="file-ref">别叫：返回值三元组</span></dd>
+
+  <dt><strong>决策审计 (decision audit)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>在每一个“做了判断”的点位同步落证的 append-only 事实凭证；存在 <code>var/audit.db</code> 的 <code>audit_decisions</code> 表。高风险/带副作用写失败 fail-closed；低风险默认降级并进 spool。
+  <br><span class="file-ref">别叫：决策日志、操作日志</span></dd>
+
+  <dt><strong>决策点 (decision_point)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>决策审计的分类枚举（13 种）：model_tool_call / argument_validation / gate_check / permission_check / business_precheck / approval_decision / confirmation_decision / retry_decision / result_governance / context_write / context_compaction / termination / deliverable_acceptance。
+  <br><span class="file-ref">别叫：审计类型、事件类型</span></dd>
+
+  <dt><strong>执行审计 (execution audit)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>工具执行尝试的只读生命周期落证；<code>audit_executions</code> 表，一个 <code>execution_id</code> 固定两行（start / end）；写失败不改变执行结果，只进 spool。
+  <br><span class="file-ref">别叫：执行日志</span></dd>
+
+  <dt><strong>补偿队列 (spool)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>审计落库失败时的本地暂存队列（内存 deque + 可选 JSONL）；下次审计操作前或退出 <code>flush()</code> 时按序补写。
+  <br><span class="file-ref">别叫：重试队列、缓冲区</span></dd>
+
+  <dt><strong>span</strong> <span class="file-ref">待验证</span></dt>
+  <dd>trace 的最小时序摘要单元（<code>TraceSpan</code>）：trace_id / name / status / duration_ms / 关联 id / 摘要 / attributes；只存摘要不存原文。
+  <br><span class="file-ref">别叫：日志、追踪记录</span></dd>
+
+  <dt><strong>trace 落点 (TraceSink)</strong> <span class="file-ref">待验证</span></dt>
+  <dd>可插拔落点：默认 <code>NoopTraceSink</code>；开启 trace 后用 <code>InMemoryTraceSink</code>（有界 2048 条），会话结束可导出 JSON。
+  <br><span class="file-ref">别叫：trace 存储、追踪器</span></dd>
+
+  <dt><strong>trace_id</strong> <span class="file-ref">待验证</span></dt>
+  <dd>一次会话/运行的追踪 ID，贯穿决策审计、执行审计与 trace span，是把三层账串起来的唯一钥匙。
+  <br><span class="file-ref">别叫：会话ID、请求ID</span></dd>
+
+  <dt><strong>治理栈 (GovernanceStack)</strong> <span class="file-ref">待验证</span></dt>
+  <dd><code>governance.py::build_governance()</code> 的返回值：打包 trace_sink / decision_auditor / execution_auditor / governor，并收拢生命周期收尾（<code>flush()</code>、<code>dump_trace()</code>）。<code>governance.py</code> 是治理链路的唯一组合根。
+  <br><span class="file-ref">别叫：治理容器、stack 对象</span></dd>
+</dl>
+
 <div class="callout key">
   <span class="label">三处最容易被混用的说法</span>
   <p>① <strong>闸门</strong>只指 runtime 的八道检查；② <strong>策略表</strong>只指
@@ -112,7 +164,7 @@
 
 <div class="nav-links">
   <span>← 起点</span>
-  <span><a href="../lessons/0001-startup-chain-trace.html">第 1 课</a> · <a href="startup-node-map.html">启动节点图</a></span>
+  <span><a href="../lessons/0001-startup-chain-trace.html">第 1 课</a> · <a href="../lessons/0002-what-are-governance-audit-trace.html">第 2 课</a> · <a href="startup-node-map.html">启动节点图</a> · <a href="governance-audit-trace-map.html">治理/审计/追踪地图</a></span>
   <span>术语表 · 打印用</span>
 </div>
 

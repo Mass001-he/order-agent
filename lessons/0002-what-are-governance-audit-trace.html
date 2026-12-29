@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 课：三层一张图——治理、审计、追踪各管什么</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<main>
+
+<div class="kicker">order-agent 治理 / 审计 / 追踪 · 第 2 课 · 第 2 单元第 1 课</div>
+<h1>三层一张图：治理、审计、追踪各管什么</h1>
+<p class="lede">
+  上一单元讲的是"程序怎么启动起来"。这一单元要回答：程序跑起来之后，
+  一次工具调用被谁<strong>改写</strong>、被谁<strong>记账</strong>、被谁<strong>录像</strong>。
+  本课只做两件事：先给你一张三层全景图，再带你亲手跑出第一份真实数据——
+  <code>var/audit.db</code> 与 <code>var/trace-dump.json</code>。
+</p>
+
+<div class="meta">
+  <span>阅读时长 ≈ 12 分钟</span>
+  <span>配套速查表：<a href="../reference/governance-audit-trace-map.html">治理/审计/追踪地图</a></span>
+  <span>术语表：<a href="../reference/glossary.html">GLOSSARY</a></span>
+  <span>实测采集：2026-12-29</span>
+  <span>装配重构核对：2026-12-29（governance.py）</span>
+</div>
+
+<div class="callout key">
+  <span class="label">这一课的判据</span>
+  <p>读完你应该能<strong>不看代码</strong>说出：治理 / audit / trace 各回答什么问题、默认开不开、数据存在哪、失败会怎样；
+  跑完一轮本地工具会话后，能对上实测数字（10 条决策 / 4 条执行 / 25 条 span / 1 个 trace_id）；
+  并用同一个 trace_id 把三层账串成一条线。</p>
+</div>
+
+<nav class="toc">
+  <strong>本节目录</strong>
+  <ol>
+    <li><a href="#map">三层分工：一张表看清</a></li>
+    <li><a href="#anchor-words">改写器、账本、行车记录仪</a></li>
+    <li><a href="#wiring">怎么搭建：一个组合根、一个 GovernanceStack</a></li>
+    <li><a href="#hands-on">亲手造出第一份数据（实操 3 步）</a></li>
+    <li><a href="#inside">数据里到底有什么（2026-12-29 实测）</a></li>
+    <li><a href="#trace-key">一个 trace_id 串起三层</a></li>
+    <li><a href="#quiz">检索练习</a></li>
+    <li><a href="#checklist">自测清单 · 下一课</a></li>
+  </ol>
+</nav>
+
+<h2 id="map">三层分工：一张表看清</h2>
+
+<table class="matrix">
+  <thead>
+    <tr>
+      <th>层</th>
+      <th>回答的问题</th>
+      <th>入口</th>
+      <th>默认状态</th>
+      <th>数据存在哪</th>
+      <th>失败会怎样</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>治理<br>ResultGovernor</td>
+      <td>模型能看到什么（清洗 / 脱敏 / 截断 / 信封）</td>
+      <td><code>runtime/governor.py</code></td>
+      <td>始终生效，无开关</td>
+      <td>不落盘：产出 <code>ControlledToolResult</code>，写进 messages（模型 Context）</td>
+      <td>fail-closed：模型只看到固定错误 <code>RESULT_GOVERNANCE_FAILED</code></td>
+    </tr>
+    <tr>
+      <td>审计<br>audit</td>
+      <td>事后能否追责（谁在何时对什么做了什么判断）</td>
+      <td><code>audit/</code></td>
+      <td><code>AUDIT_ENABLED</code> 默认 true</td>
+      <td><code>var/audit.db</code>（SQLite · WAL · 两张表 · append-only 触发器）；落库失败进 spool</td>
+      <td>高风险 / 带副作用：fail-closed 抛 <code>DecisionAuditError</code>；低风险：降级告警并进 spool</td>
+    </tr>
+    <tr>
+      <td>追踪<br>trace</td>
+      <td>过程怎么一步步发生（顺序 / 耗时 / 摘要）</td>
+      <td><code>trace/contracts.py</code></td>
+      <td><code>TRACE_ENABLED</code> 默认 false（Noop）；<code>--trace-dump</code> 自动开</td>
+      <td>内存 <code>InMemoryTraceSink</code>（有界 2048 条）→ 退出时导出 JSON</td>
+      <td>只告警，绝不拖慢主流程</td>
+    </tr>
+  </tbody>
+</table>
+
+<p class="sig">governance.py:120-188、main.py:487-501、main.py:894-896、config.py:171-181、audit/schema.sql:1-99、trace/contracts.py:3-13</p>
+
+<div class="callout insight">
+  <span class="label">为什么必须拆成三层</span>
+  <p>三者的<strong>失败语义正好相反</strong>：治理拦在模型前面，必须同步、可拦截，所以有资格 fail-closed；
+  audit 是事后凭证，必须不可篡改，写失败对高风险动作同样要拦住；trace 是观测面，必须"可丢、不干预"。
+  硬捏成一个模块，失败处理一定拧巴。</p>
+</div>
+
+<h2 id="anchor-words">改写器、账本、行车记录仪</h2>
+
+<ul>
+  <li><strong>治理 = 改写器</strong>：同步、拦在模型前面。同一份工具结果，经过它才会变成模型看到的样子（清洗控制字符、脱敏、截断或拒收、套受控信封）。</li>
+  <li><strong>audit = 账本</strong>：append-only 的事实凭证。谁做了判断、依据什么、放行还是拦截、治理前后摘要各是什么——都记在这里，事后能查、不能改。</li>
+  <li><strong>trace = 行车记录仪</strong>：旁路时序摘要。默认不装；装了就按时间线记下每个 span 的耗时、状态、摘要——看全程，但掉了也不翻车。</li>
+</ul>
+
+<h2 id="wiring">怎么搭建：一个组合根、一个 GovernanceStack</h2>
+
+<p>三者不是三个独立服务。它们的失败语义相反，所以必须分成独立模块（governance.py:1-18）；
+而跨模块的“接线”集中在一个<strong>组合根</strong>：<code>governance.py::build_governance()</code>（governance.py:120-188）。
+会话开始前它一次性装配好四个组件，打包成 <code>GovernanceStack</code> 返回（governance.py:83-97）——
+<strong>共享同一个 trace_sink，也就共享同一个 trace_id 口径</strong>；<code>main.py</code> 拿到 stack 后只做注入与收尾，
+不再关心组件内部怎么拼。</p>
+
+<p class="sig">governance.py:120-188（装配）、governance.py:83-117（GovernanceStack）、main.py:65（import）、main.py:741（调用点）</p>
+
+<table>
+  <thead>
+    <tr><th>组件（stack 字段）</th><th>构造位置</th><th>关键行（file:line）</th><th>交给谁</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>trace_sink</td>
+      <td><code>build_governance</code></td>
+      <td>governance.py:148-150（<code>TRACE_ENABLED</code> 决定 InMemory / Noop）</td>
+      <td>DecisionAuditor、ExecutionAuditor、ResultGovernor、AgentLoop</td>
+    </tr>
+    <tr>
+      <td>decision_auditor</td>
+      <td><code>build_governance</code></td>
+      <td>governance.py:156-162（有 audit_store）/ 170-174（无）；决策 spool 路径由 <code>derive_decision_spool_path</code>（audit/spool.py:147-161）派生</td>
+      <td>ResultGovernor、AgentLoop、ToolchainOptions</td>
+    </tr>
+    <tr>
+      <td>execution_auditor</td>
+      <td><code>build_governance</code></td>
+      <td>governance.py:163-168（有 audit_store）/ 175（无）</td>
+      <td>ToolchainOptions（工具链运行时）</td>
+    </tr>
+    <tr>
+      <td>governor</td>
+      <td><code>build_governance</code></td>
+      <td>governance.py:176-182（全局默认体积 / 超限 / 脱敏 + decision_auditor + trace_sink）</td>
+      <td>AgentLoopOptions.governor（main.py:790）→ loop.py:294 → ToolDispatcher</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>两条注入线都从同一个 stack 取字段：<code>toolchain_session(...)</code> 拿到
+<code>stack.decision_auditor / stack.execution_auditor / stack.trace_sink</code>（main.py:747-756）；
+<code>AgentLoopOptions(...)</code> 拿到 <code>stack.governor / stack.decision_auditor / stack.trace_sink</code>（main.py:779-798）。
+退出时的收尾也收拢在 stack 上：<code>stack.flush()</code>（main.py:804 → governance.py:99-108），
+再按需 <code>stack.dump_trace()</code>（main.py:806 → governance.py:110-117 → <code>export_trace_dump</code> at governance.py:52-80）。</p>
+
+<div class="callout insight">
+  <span class="label">为什么返回 GovernanceStack 而不是裸元组</span>
+  <p>旧版 <code>_build_governance()</code> 返回 4 元组，由 <code>main.py</code> 自己拆包、自己安排先 flush 谁再 flush 谁。
+  拆到 <code>governance.py</code> 后：装配规则、组件访问（<code>stack.governor</code> 等）与生命周期收尾（<code>flush / dump_trace</code>）都归
+  <code>GovernanceStack</code> 管，<code>main.py</code> 只剩“拿 stack → 注入 → 收尾”三步；
+  依赖方向保持 <code>trace &lt;- audit &lt;- runtime</code>，<code>governance.py</code> 只被 CLI / 会话入口 import（governance.py:7-8）。</p>
+</div>
+
+<div class="callout gotcha">
+  <span class="label">两个容易踩的默认值</span>
+  <p>① 不给 <code>--trace-dump</code> 时 trace 是关的：默认落点是 <code>NoopTraceSink</code>，span 直接丢弃。
+  给了 <code>--trace-dump</code> 且 trace 没开时，main.py:894-896 会自动把 <code>trace_enabled</code> 置 true，否则抓不到任何 span。<br>
+  ② 审计不需要额外开关：<code>AUDIT_ENABLED</code> 默认 true；默认库路径是项目根 <code>var/audit.db</code>（main.py:487-501）。</p>
+</div>
+
+<h2 id="hands-on">亲手造出第一份数据（实操 3 步）</h2>
+
+<p><strong>第 1 步：看起点。</strong>本轮之前，<code>var/</code> 下只有 <code>approvals.db</code>——没有 <code>audit.db</code>，
+因为还没跑过一轮"会调工具"的会话。下面的实测已由我把第一份数据跑出来；你照着复跑一遍，数字会对上。</p>
+
+<p><strong>第 2 步：跑一轮最小本地会话</strong>（在项目根目录的 PowerShell 里）：</p>
+<pre class="code"><code>uv run order-agent --local-only --trace-dump var/trace-dump.json</code></pre>
+<p>出现 <code>你&gt; </code> 后输入：<code>请查询我所在的城市和区域，以及我的饮品偏好</code>，
+等助手回答完，再输入 <code>exit</code>。</p>
+
+<div class="callout gotcha">
+  <span class="label">为什么用 --local-only</span>
+  <p>不连 MCP，避开网络波动（第 1 课见过 my-coffee 时连时断）；只挂 4 个本地工具，
+  其中两个只读画像工具不需要审批/确认，正好能走完"模型调用 → 闸门 → 执行 → 治理 → 写回"完整链条，
+  又不会触发交互提示。</p>
+</div>
+
+<p><strong>第 3 步：核对两个产物。</strong></p>
+
+<div class="evidence">
+  <div class="evidence-head"><span>锚点 ① · 会话输出（stdout）</span><span class="src">--local-only --trace-dump（2026-12-29 实测）</span></div>
+<pre><code>已连接 provider=deepseek model=deepseek-v4-flash
+已挂载 4 个工具：local_get_user_location, local_get_drink_preference, local_transfer, finish_task
+已授予权限：profile:read, task:finish, transfer:execute
+有副作用的操作会先向你确认；输入 exit 退出。
+
+你&gt; 助手&gt; 你所在城市与区域是北京·朝阳门；偏好为生椰拿铁、大杯、热、不另外加糖。
+...
+你&gt; [提示] 已导出 25 条 trace span 到 var\trace-dump.json
+bye</code></pre>
+</div>
+
+<div class="evidence">
+  <div class="evidence-head"><span>锚点 ② · 执行日志（stderr）</span><span class="src">tool_success 两笔</span></div>
+<pre><code>INFO order_agent.runtime.executor: tool_success tool=local_get_user_location call_id=call_00_k9XDOvgT6vP0SF3ajg6E8020 source=local version=1.0.0 risk=low
+INFO order_agent.runtime.executor: tool_success tool=local_get_drink_preference call_id=call_01_8ku1Lkh4C1QnTGmRns6i7894 source=local version=1.0.0 risk=low</code></pre>
+</div>
+
+<div class="evidence">
+  <div class="evidence-head"><span>锚点 ③ · 产物文件</span><span class="src">var/ 目录（实测）</span></div>
+<pre><code>var\audit.db          53248 bytes
+var\trace-dump.json   14496 bytes</code></pre>
+</div>
+
+<h2 id="inside">数据里到底有什么（2026-12-29 实测）</h2>
+
+<p>先看 <code>audit.db</code> 的两张表（用 Python 标准库 <code>sqlite3</code> 查的）：</p>
+
+<div class="evidence">
+  <div class="evidence-head"><span>锚点 ④ · audit.db 全貌</span><span class="src">audit_decisions / audit_executions</span></div>
+<pre><code>audit_decisions rows = 10
+audit_executions rows = 4
+decision_point      verdict  count
+context_write       allow    2
+gate_check          allow    2
+model_tool_call     allow    2
+result_governance   allow    2
+termination         accept   1   (NATURAL_STOP)
+termination         defer    1   (CONTINUE)</code></pre>
+</div>
+
+<p>两个本地工具，每次调用落 4 条决策——<code>model_tool_call</code>（模型发起，actor=model）→
+<code>gate_check</code>（闸门放行，actor=gate，reason=ALLOWED）→ <code>result_governance</code>
+（治理关卡，actor=governance，reason=OK）→ <code>context_write</code>（写回上下文，actor=loop，
+带治理前后摘要）。2 × 4 = 8 条，加上会话级 2 条 <code>termination</code>（第 1 轮 defer CONTINUE、
+第 2 轮 accept NATURAL_STOP）= 10 条。</p>
+
+<div class="evidence">
+  <div class="evidence-head"><span>锚点 ⑤ · audit_executions 时间线</span><span class="src">(execution_id, phase) 复合主键</span></div>
+<pre><code>execution_id    phase  tool_name                    status   raw_size  duration_ms
+5643cc511b3d…   start  local_get_user_location      running  0         0
+5643cc511b3d…   end    local_get_user_location      success  71        0
+2afcac4d4eba…   start  local_get_drink_preference   running  0         0
+2afcac4d4eba…   end    local_get_drink_preference   success  128       0</code></pre>
+</div>
+
+<p>一个 <code>execution_id</code> 固定两行：<code>start</code> 时 status=running；
+<code>end</code> 时 status=success，<code>raw_size</code> 是治理前负载的字符数（71 / 128）。
+本地工具是内存查表，所以 <code>duration_ms</code> 为 0。</p>
+
+<p>再看 trace 导出文件：</p>
+
+<div class="evidence">
+  <div class="evidence-head"><span>锚点 ⑥ · trace-dump.json 全貌</span><span class="src">span_count=25</span></div>
+<pre><code>span_count = 25   top keys = ['span_count', 'spans']
+name               count
+decision           10
+execution_attempt  4
+result_governance  2
+model_call         2
+turn               2
+termination        2
+tool_dispatch      1
+context_write      1
+agent_run          1
+trace_ids = ['cbc49c80019d42a4a8f670b5da5a5aa3']
+first span = {"name":"model_call","status":"ok","duration_ms":912,"round_no":1,
+              "attributes":{"model":"deepseek-v4-flash","stop_reason":"tool_use"}, ...}</code></pre>
+</div>
+
+<div class="callout insight">
+  <span class="label">数字对账（这一课最值钱的部分）</span>
+  <p>· trace 里 10 条 <code>decision</code> span ↔ <code>audit_decisions</code> 10 行（同一 decision_id）；<br>
+  · trace 里 4 条 <code>execution_attempt</code> span ↔ <code>audit_executions</code> 4 行（start/end 各一条 span，同一 execution_id）；<br>
+  · trace 里 2 条 <code>result_governance</code> span ↔ 2 条 <code>result_governance</code> 决策；<br>
+  · trace 独有、audit 不记的：<code>model_call</code> 2、<code>turn</code> 2、<code>tool_dispatch</code> 1、<code>agent_run</code> 1——它们只关心顺序与耗时；<br>
+  · 注意一处不对称：<code>context_write</code> span 只有 1 条（按轮次打点），而 <code>context_write</code> 决策是 2 条（按每条结果落证）。</p>
+</div>
+
+<h2 id="trace-key">一个 trace_id 串起三层</h2>
+
+<p>本次会话全部记录共用一个 <code>trace_id</code>：<code>cbc49c80019d42a4a8f670b5da5a5aa3</code>。
+它由 <code>AgentLoop.__init__</code> 创建（<code>context.trace_id</code> 优先，否则 uuid4，loop.py:283），
+然后被透传进事件、决策审计、执行审计与每个 span。所以查一次调用的正确姿势永远是<strong>先拿 trace_id</strong>：</p>
+
+<table>
+  <thead><tr><th>入口</th><th>怎么查</th><th>在哪工作</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>裸 SQL</td>
+      <td><code>select decision_point, verdict, reason_code, tool_name from audit_decisions where trace_id = ? order by created_at</code></td>
+      <td><code>var/audit.db</code>（audit_decisions / audit_executions 两张表）</td>
+    </tr>
+    <tr>
+      <td>Python API</td>
+      <td><code>SqliteAuditStore("var/audit.db").list_decisions(trace_id=...)</code> / <code>.list_executions(trace_id=...)</code></td>
+      <td>audit/store.py:242、275</td>
+    </tr>
+    <tr>
+      <td>trace dump</td>
+      <td><code>[s for s in dump["spans"] if s["name"] == "result_governance"]</code>（或按 trace_id 过滤）</td>
+      <td><code>var/trace-dump.json</code> 的 <code>spans</code> 数组</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>可执行命令与更多 SQL 模板见 <a href="../reference/governance-audit-trace-map.html">治理/审计/追踪地图</a>。
+先记住结论：<strong>audit 是持久账本（按 trace_id 回放），trace 是时序摘要（按 name / trace_id 过滤），二者靠 trace_id、decision_id、execution_id 对账。</strong></p>
+
+<h2 id="quiz">检索练习</h2>
+
+<p>先合上页面，凭记忆作答；答错时回到对应小节重读，再回来重做。</p>
+
+<div class="quiz"
+     data-question="治理、审计（audit）、追踪（trace）三者的失败语义，哪条正确？"
+     data-options="治理 fail-closed；audit 高风险 fail-closed；trace 只告警|三者都 fail-closed，任何写失败都拦住主流程|治理只告警；audit 永不拦截；trace fail-closed|三者都只告警，失败后静默丢弃不影响主流程"
+     data-answer="0"
+     data-explain="治理异常 -> RESULT_GOVERNANCE_FAILED（governor.py:294-317）；DecisionAuditor 对高风险/带副作用写失败抛 DecisionAuditError（decision.py:170-231）；trace span 失败仅 logger.warning。"></div>
+
+<div class="quiz"
+     data-question="不改 .env 的默认配置下，关于 audit 与 trace 的说法哪个正确？"
+     data-options="audit 默认开写 var/audit.db；trace 默认关，--trace-dump 才抓得到 span|audit 和 trace 都默认开，同时落盘到 var/ 下两个文件|audit 默认关要 AUDIT_ENABLED=true；trace 默认开，退出自动导出|audit 和 trace 都默认关，都要手动改 .env 才会生效"
+     data-answer="0"
+     data-explain="config.py:171-179：audit_enabled=True、trace_enabled=False；main.py:894-896 --trace-dump 自动置 trace_enabled=True；默认审计库 var/audit.db（main.py:487-501）。"></div>
+
+<div class="quiz"
+     data-question="如果 ResultGovernor 内部抛出未预期异常，模型会看到什么？"
+     data-options="固定错误信封 RESULT_GOVERNANCE_FAILED，不含原始内容|原始 payload 原样返回，方便模型自行判断|空 content 的受控结果，且 is_error=False|DecisionAuditError 直接上抛，本轮中断"
+     data-answer="0"
+     data-explain="governor.govern 捕获一切 Exception -> _governance_failed（governor.py:885），用 governance_failed_result 造固定错误信封，绝不暴露未治理原文。"></div>
+
+<div class="quiz"
+     data-question="一次成功的只读工具调用，在 audit 两张表里各留下几行？"
+     data-options="决策 4 行（发起/闸门/治理/写回），执行 2 行（start/end）|决策 2 行（发起/闸门），执行 1 行（end）|决策 2 行（治理/写回），执行 2 行（start/end）|决策 4 行，执行 4 行（start/retry/end/cleanup）"
+     data-answer="0"
+     data-explain="实测 2 次调用：每条 model_tool_call -> gate_check -> result_governance -> context_write 4 条决策，执行表一个 execution_id 固定 start/end 两行（execution_id+phase 复合主键）。"></div>
+
+<div class="quiz"
+     data-question="想查“刚才那次会话里模型对 local_get_user_location 的治理动作”，最直接的过滤键是？"
+     data-options="audit_decisions.trace_id（或 dump 里 span 的 trace_id）|audit_executions.execution_id|approvals.db 的 approval_id|var/audit.db 里的 created_at 日期"
+     data-answer="0"
+     data-explain="trace_id 是会话唯一钥匙（实测 10 条决策 + 25 条 span 全同值）；execution_id 只定位一次执行尝试；approvals.db 是审批库，不是审计库。"></div>
+
+<div class="quiz"
+     data-question="会话退出时“补写双审计 spool + 导出 trace”现在通过什么入口完成？"
+     data-options="stack.flush() 与 stack.dump_trace()，收拢在 GovernanceStack 上|main.py 直接调 decision_auditor.flush() 与 _export_trace_dump|AgentLoop 退出时自动调用，main.py 无需参与|只导出 trace，spool 只在进程退出时由 SQLite 自动补写"
+     data-answer="0"
+     data-explain="main.py:802-807：finally 里 stack.flush()（governance.py:99-108）与 stack.dump_trace(...)（governance.py:110-117）；旧版散落在 main.py 的 _export_trace_dump 已迁入 governance.py:52-80。"></div>
+
+<div class="quiz-score" id="quiz-score"></div>
+
+<h2 id="checklist">自测清单 · 下一课</h2>
+
+<h3>自测清单（能口头答出就算过关）</h3>
+<ol>
+  <li>说出治理 / audit / trace 各自回答的问题、默认开不开、数据存在哪、失败会怎样。</li>
+  <li>说出 <code>governance.py::build_governance()</code> 返回的 <code>GovernanceStack</code> 四个字段、分别交给 ToolchainOptions 还是 AgentLoopOptions，以及退出时收尾调用哪两个方法。</li>
+  <li>解释为什么给了 <code>--trace-dump</code> 就能抓到 span；不给时 span 去哪了？</li>
+  <li>复述 2026-12-29 的实测数字（10 / 4 / 25 / 1 个 trace_id），并解释每个数字的来源。</li>
+  <li>说出至少两个"trace 有、audit 没有"的 span 名称，以及一个"audit 多、trace 少"的不对称点。</li>
+  <li>说出三种查询入口（裸 SQL、SqliteAuditStore API、trace dump 过滤）各自操作的对象。</li>
+</ol>
+
+<div class="callout key">
+  <span class="label">下一课已经铺好</span>
+  <p>第 3 课《audit 怎么存：决策审计与执行审计的写入链路》——
+  从 <code>DecisionAuditor.emit</code>（audit/decision.py:87）与 <code>ExecutionAuditor.start/end</code>
+  （audit/execution.py:103、195）出发，看一条记录如何经 <code>SqliteAuditStore.append_decision / append_execution</code>
+  （audit/store.py:210、220）落进两张表，以及 schema.sql 的 append-only 触发器如何防篡改。</p>
+</div>
+
+<h3>主源（建议按这个顺序读）</h3>
+<ol>
+  <li><a href="https://www.sqlite.org/lang_createtrigger.html">SQLite 官方文档：CREATE TRIGGER</a> —— BEFORE UPDATE / DELETE 与 RAISE(ABORT)（本课"append-only"一词的由来）。</li>
+  <li><a href="https://www.sqlite.org/wal.html">SQLite 官方文档：Write-Ahead Logging</a> —— 审计库为什么设 PRAGMA journal_mode=WAL。</li>
+  <li><a href="https://docs.python.org/3/library/sqlite3.html">Python 官方文档：sqlite3</a> —— 标准库连接与参数化查询（本课查 audit.db 用的就是它）。</li>
+  <li><a href="https://opentelemetry.io/docs/concepts/signals/traces/">OpenTelemetry 文档：Traces</a> —— trace / span / attribute 概念参照（项目实现以源码为准）。</li>
+</ol>
+
+<p class="source-note">
+  想深挖某一层、或想让我现场演示某条查询命令，直接问。
+  如果自测清单有哪一条答不上来，先告诉我卡在哪一条，我们回炉。
+</p>
+
+<div class="nav-links">
+  <span><a href="0001-startup-chain-trace.html">← 第 1 课：启动链路</a></span>
+  <span><a href="../reference/governance-audit-trace-map.html">治理/审计/追踪地图（速查表）</a> · <a href="../reference/glossary.html">术语表</a> · <a href="../MISSION.md">MISSION</a></span>
+  <span>下一课：第 3 课 · audit 怎么存 →</span>
+</div>
+</main>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

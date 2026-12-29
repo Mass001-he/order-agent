@@ -1,4 +1,4 @@
-# order-agent 启动链路 Resources
+# order-agent 学习 Resources
 
 ## Knowledge
 
@@ -22,6 +22,14 @@
   Streamable HTTP 传输的请求/响应形状与 `MCP-Protocol-Version` 头。Use for: 排查 MCP 连接层问题。
 - [python-dotenv 文档](https://pypi.org/project/python-dotenv/)
   `load_dotenv(dotenv_path=..., override=True)` 的覆盖语义——这正是本项目 `.env` 能覆盖进程环境变量的原因。Use for: 讲清配置加载优先级。
+- [SQLite 官方文档：CREATE TRIGGER](https://www.sqlite.org/lang_createtrigger.html)
+  BEFORE UPDATE / DELETE 触发器与 `RAISE(ABORT, ...)` 的语义。Use for: 解释 `audit_decisions` / `audit_executions` 的 append-only 强制（audit/schema.sql:77-99）。
+- [SQLite 官方文档：Write-Ahead Logging](https://www.sqlite.org/wal.html)
+  WAL 模式的读写并发与持久性语义。Use for: 解释 `SqliteAuditStore` 的 `PRAGMA journal_mode=WAL`（audit/store.py:196-201）。
+- [Python 官方文档：sqlite3](https://docs.python.org/3/library/sqlite3.html)
+  标准库连接、row_factory、参数化查询与事务语义。Use for: 教 `SqliteAuditStore` 与裸 SQL 查询 audit.db。
+- [OpenTelemetry 文档：Traces](https://opentelemetry.io/docs/concepts/signals/traces/)
+  trace / span / attribute 的概念模型。Use for: 说明本项目 trace 设计（只存摘要、旁路不干预）与行业概念的对应关系，不是项目实现依据。
 
 ## Wisdom (Communities)
 
@@ -36,3 +44,4 @@
 
 - **中文高质量 MCP 协议实战资料稀缺**：官方规范尚无中文版，第三方解读质量参差。本工作区目前的策略是"一手规范 + 真实运行日志"自建素材，不依赖二手中文教程。
 - **uv 在 Windows + PowerShell 下的行为缺少系统化文档**：`uv run` 触发 stderr 输出时被 PowerShell 判成 NativeCommandError 这类问题，目前只能靠实测规避（设置 `PYTHONIOENCODING`、用 `2>$null` 重定向）。
+- **本项目 audit / trace 的设计依据只存在于源码注释**：没有外部文章或规范可引。教学以源码 file:line + 实测输出为一等证据；OpenTelemetry 只作概念参照。
