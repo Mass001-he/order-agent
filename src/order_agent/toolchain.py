@@ -29,15 +29,21 @@ from pathlib import Path
 from .approvals.store import ApprovalStore
 from .audit.decision import DecisionAuditor
 from .audit.execution import ExecutionAuditor
+from .llm.contracts import LLMProvider
 from .mcp.config import ServerSpec, read_denied_tools, read_disabled_servers
 from .mcp.connection import Connector, connect_servers
 from .mcp.setup import DiscoveredServer, build_registry, normalize_tool_name
 from .permissions import PermissionGrant, resolve_grants
+from .planning.contracts import DEFAULT_MAX_REVISIONS
+from .planning.executor import make_finish_task_plan_gate
+from .planning.store import PlanStore
+from .planning.tools import build_plan_tools
 from .runtime.contracts import ExecutionContext
 from .runtime.executor import ToolRuntime
 from .runtime.registry import ToolDefinition, ToolRegistry, ToolSnapshot
 from .tools import build_fs_tools, build_shell_tools
 from .tools.local import build_local_tools
+from .tools.terminal import FINISH_TASK_TOOL_NAME
 from .trace.contracts import TraceSink
 
 logger = logging.getLogger(__name__)
@@ -79,6 +85,13 @@ class ToolchainOptions:
             （仅连接期使用）。
         connector: 连接器，默认用真实连接；测试可注入假连接器（仅连接期使用）。
         on_notice: 提示回调（打印告警用），默认丢弃（仅连接期使用）。
+        plan_store: 计划存储（功能点：planning）。非 None 时：
+            1) 挂载七个计划工具（create_plan/get_plan/list_plans/update_plan_step/
+               patch_plan/replan/cancel_plan）；
+            2) 给 finish_task 挂上计划完成预检查（活跃计划未完成时拒绝收束）。
+        plan_llm: 供 create_plan / replan 内部 LLM 拆解步骤使用（TODO 实现时用）；
+            为 None 时计划工具 handler 应返回可读错误。
+        plan_max_revisions: 默认修订预算（来自 Settings.agent_plan_max_revisions）。
     """
 
     # 挂载选择
@@ -99,6 +112,10 @@ class ToolchainOptions:
     trace_id: str | None = None
     workspace: Path | None = None
     env_path: Path | None = None
+    # ---- planning：计划存储 / 拆解 LLM / 修订预算 ----
+    plan_store: PlanStore | None = None
+    plan_llm: LLMProvider | None = None
+    plan_max_revisions: int = DEFAULT_MAX_REVISIONS
     # 连接期行为（仅 toolchain_session 使用）
     degrade_on_mcp_failure: bool = True
     connector: Connector | None = None
@@ -276,6 +293,9 @@ def build_toolchain(
     user_id = opts.user_id
     tenant_id = opts.tenant_id
     env_path = opts.env_path
+    plan_store = opts.plan_store
+    plan_llm = opts.plan_llm
+    plan_max_revisions = opts.plan_max_revisions
 
     registry = ToolRegistry()
     routes: dict[str, str] = {}
@@ -303,6 +323,13 @@ def build_toolchain(
             if tool.name in routes:
                 logger.warning("工具名冲突，跳过本地工具: %s", tool.name)
                 continue
+            # 功能点（planning）：finish_task 挂计划完成业务预检查——
+            # 同一会话存在活跃未完成计划时拒绝结束（硬约束，fail-closed），
+            # 无计划 / 计划已完成 / 已取消时放行（预检查时序在 RBAC 之后、审批之前）
+            if tool.name == FINISH_TASK_TOOL_NAME and plan_store is not None:
+                tool = replace(
+                    tool, precheck=make_finish_task_plan_gate(plan_store)
+                )
             if _is_denied_name(tool.name, denied_tools):
                 # 拉黑的本地工具照样注册，但策略上标成不可调用
                 tool = replace(tool, policy=replace(tool.policy, denied=True))
@@ -310,6 +337,26 @@ def build_toolchain(
             routes[tool.name] = tool.version
             # 按工具声明的前置依赖标记健康（画像工具声明了 local-profile-store，
             # 转账工具不依赖外部服务）
+            healthy.update(tool.policy.dependencies)
+            candidates.append(tool)
+
+    # 功能点（planning）：挂载计划工具（仅当装配了 PlanStore 时）。
+    # 七个工具（增删改查 + 流程控制）走与本地工具相同的注册/拉黑/白名单/
+    # 健康依赖链路；权限 plan:read / plan:write 可由白名单收紧。
+    if plan_store is not None:
+        for tool in build_plan_tools(
+            plan_store,
+            llm=plan_llm,
+            default_max_revisions=plan_max_revisions,
+        ):
+            if tool.name in routes:
+                logger.warning("工具名冲突，跳过计划工具: %s", tool.name)
+                continue
+            if _is_denied_name(tool.name, denied_tools):
+                tool = replace(tool, policy=replace(tool.policy, denied=True))
+            registry.register(tool)
+            routes[tool.name] = tool.version
+            # plan-store 依赖随挂载标记健康（否则闸门 8 会拦下所有计划工具）
             healthy.update(tool.policy.dependencies)
             candidates.append(tool)
 

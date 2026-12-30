@@ -44,11 +44,20 @@ NORMAL_LLM_STOP_REASONS = frozenset({"stop", "tool_use"})
 
 @dataclass(frozen=True)
 class RoundContext:
-    """一轮推理前组装好的上下文：最新快照、工具声明与执行上下文。"""
+    """一轮推理前组装好的上下文：最新快照、工具声明与执行上下文。
+
+    Attributes:
+        snapshot: 本轮可见的工具快照。
+        tools: 本轮给模型的工具声明（provider 格式）。
+        context: 带中止信号/轮次编号的执行上下文。
+        plan_context: 本轮动态计划进度卡（功能点：planning）；非空时
+            由 call_model 临时拼进 system 前缀，不写入历史消息。
+    """
 
     snapshot: ToolSnapshot
     tools: list[dict[str, Any]]
     context: ExecutionContext
+    plan_context: str | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +87,55 @@ class TurnExit:
     result: LoopResult
     message: Message | None
     stop_reason: LLMStopReason
+
+
+# 计划进度卡拼接到 system 前缀时的固定分隔头
+PLAN_CONTEXT_HEADER = "\n\n[当前计划状态]\n"
+
+
+def with_plan_context(
+    messages: Sequence[Message],
+    plan_context: str | None,
+) -> list[Message]:
+    """把本轮计划进度卡临时拼进请求的 system 前缀（不修改历史 messages）。
+
+    功能点（planning）：计划状态每轮刷新但不污染对话历史（tool_call 与
+    回执配对、上下文压缩都作用于原 messages）。
+
+    Args:
+        messages: 当前对话历史（只读）。
+        plan_context: 本轮进度卡文本；None/空串时原样返回副本。
+
+    Returns:
+        带进度卡的新消息列表（第一条 system 消息追加进度卡；没有 system 消息时在最前插入一条）。
+    """
+    # 步骤 1：无进度卡（None/空串）——直接返回浅拷贝，不触碰原列表
+    if not plan_context:
+        return list(messages)
+    # 步骤 2：给进度卡套上固定分隔头（"\n\n[当前计划状态]\n"），
+    # 让模型能把动态进度卡和原有 system 提示词区分开
+    block = PLAN_CONTEXT_HEADER + plan_context
+    # 步骤 3：新建列表承载注入结果，遍历原历史只读不改
+    injected: list[Message] = []
+    # 标记是否已找到并改写第一条 system 消息
+    replaced = False
+    for message in messages:
+        if not replaced and message.get("role") == "system":
+            # 第一条 system：用 {**message, ...} 生成新 dict（浅拷贝）
+            # 在原 content 末尾追加进度卡，不污染原消息对象
+            content = message.get("content")
+            # content 可能为 None 或非字符串，兜底按空串处理
+            base = content if isinstance(content, str) else ""
+            injected.append({**message, "content": base + block})
+            replaced = True
+        else:
+            # 其余消息（含后续 system）原样保留引用
+            injected.append(message)
+    if not replaced:
+        # 步骤 4：历史里没有 system 消息，在最前插入一条承载进度卡。
+        # 整条 system 都是进度卡，无需再套 PLAN_CONTEXT_HEADER 分隔头
+        injected.insert(0, {"role": "system", "content": plan_context})
+    return injected
 
 
 def discard_message(messages: list[Message], message: Message) -> None:
@@ -312,11 +370,13 @@ async def call_model(
         普通 LLMError 原样上抛（由 run 回滚孤儿消息）。
     """
     final: ChatResponse | None = None
+    # 功能点（planning）：把本轮计划进度卡临时拼进 system 前缀（不改历史消息）
+    request_messages = with_plan_context(messages, round_ctx.plan_context)
 
     async def consume() -> ChatResponse:
         nonlocal final
         async for event in llm.astream(
-            messages=list(messages),
+            messages=request_messages,
             tools=round_ctx.tools,
             tool_choice="auto",
             signal=signal,

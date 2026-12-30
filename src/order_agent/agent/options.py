@@ -48,6 +48,10 @@ class AgentLoopOptions:
         trace_sink: trace 落点（功能点：运行观测）；为 None 时用 NoopTraceSink。
         context_budget_chars: 模型调用前 tool 消息 content 总字符预算；
             None 或 <=0 表示不做上下文压缩（功能点：上下文预算控制）。
+        plan_context_provider: 计划进度卡提供方（功能点：planning）。
+            每轮推理前调用，返回当前计划状态文本；非空时由 call_model 临时
+            拼进本轮请求的 system 前缀（不写入消息历史）。为 None 时不注入；
+            提供方抛异常只告警按 None 处理（不打断主循环）。
     """
 
     model: str | None = None
@@ -64,3 +68,5 @@ class AgentLoopOptions:
     decision_auditor: DecisionAuditor | None = None
     trace_sink: TraceSink | None = None
     context_budget_chars: int | None = None
+    # ---- planning：每轮注入的计划进度卡（不写入历史消息）----
+    plan_context_provider: Callable[[], str | None] | None = None

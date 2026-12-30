@@ -77,7 +77,19 @@ order-agent --local-only --enable-fs-tools
 
 # 指定审批记录库路径（默认 var/approvals.db，也可用 .env 的 APPROVAL_DB_PATH）
 order-agent --local-only --enable-shell --approval-db ./var/approvals.db
+
+# ---- 计划验证（planning）----
+
+# 在终端打印每个 LLM 轮次、每次工具调用的参数与受控结果摘要（观察计划执行过程）
+order-agent --local-only --show-tools
+
+# 只读查看计划详情与事件时间线（不进入对话、不调 LLM；不传 PLAN_ID 取最新计划）
+order-agent --show-plan --plan-db ./var/plans.db
+order-agent --show-plan plan-xxxxxxxxxxxx --plan-db ./var/plans.db
 ```
+
+对话过程中输入 `/plan`（或 `/plan plan-xxxxxxxxxxxx`）可查看当前会话计划的步骤状态、观测证据与事件时间线；
+完整的 planning 验证流程见 [docs/planning-verification.md](./docs/planning-verification.md)。
 
 对话过程中输入 `/reset` 可以清空对话历史与配额账本，开启一段新会话：
 上下文、token 累计、重试预算与同参重调指纹账全部重新计算。

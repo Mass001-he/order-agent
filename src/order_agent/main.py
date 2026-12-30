@@ -19,7 +19,14 @@
 - --enable-fs-tools：挂载只读文件工具（默认不挂）
 - --approval-db：审批记录库路径（SQLite 开发用，生产建议 PostgreSQL）
 - --audit-db：审计记录库路径（SQLite 开发用，生产建议 PostgreSQL）
+- --plan-db：计划记录库路径（SQLite 开发用；留空则用 var/plans.db）
+- --show-tools：在终端打印每个 LLM 轮次、每次工具调用的参数与受控结果摘要（观察计划执行过程）
+- --show-plan [PLAN_ID]：只读打印计划详情与事件时间线后退出（不传 ID 取最新计划）
 - --trace-dump：会话结束时把内存 trace span 导出为 JSON 文件（自动开启 trace）
+
+会话内命令：
+- /reset：清空对话历史与配额账本
+- /plan [PLAN_ID]：查看计划详情（步骤状态 + 观测证据 + 事件时间线）
 """
 
 from __future__ import annotations
@@ -41,12 +48,20 @@ from .agent.events import (
     MessageDiscarded,
     MessageEnd,
     MessageUpdate,
+    ToolExecutionEnd,
+    ToolExecutionStart,
+    TurnEnd,
+    TurnStart,
 )
 from .agent.guard import LoopGuard, MaxRoundsGuard
 from .agent.loop import AgentLoop
 from .agent.options import AgentLoopOptions
 from .agent.progress import ProgressGuard
-from .agent.prompts import DEFAULT_SYSTEM_PROMPT, SYSTEM_PROMPT
+from .agent.prompts import (
+    DEFAULT_SYSTEM_PROMPT,
+    PLANNING_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+)
 from .approvals import (
     ApprovalStore,
     GateDecisionInfo,
@@ -79,6 +94,13 @@ from .mcp.config import (
 )
 from .mcp.connection import DEFAULT_CONFIG_PATH
 from .permissions import merge_allowlists
+from .planning import (
+    PlanStore,
+    SqlitePlanStore,
+    make_plan_context_provider,
+    make_plan_probe,
+    render_plan_detail,
+)
 from .runtime.contracts import ToolCall
 from .runtime.registry import ToolDefinition
 from .toolchain import ToolChain, ToolchainOptions, toolchain_session
@@ -88,6 +110,13 @@ EXIT_WORDS = frozenset({"exit", "quit", "q"})
 
 # 重置会话的命令：清空历史与配额账本
 RESET_COMMAND = "/reset"
+
+# 查看计划的命令：/plan [PLAN_ID]，缺省取当前会话最近更新的计划
+PLAN_COMMAND = "/plan"
+
+# --show-tools 打印工具参数/结果摘要时的单行长度上限（避免终端被长 JSON 淹没）
+TOOL_ARG_TEXT_LIMIT = 300
+TOOL_RESULT_TEXT_LIMIT = 220
 
 # 横幅里最多展示几个工具名
 BANNER_TOOL_LIMIT = 8
@@ -195,6 +224,26 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         dest="audit_db",
         help="审计记录库路径（默认读 AUDIT_DB_PATH，留空用项目根 var/audit.db）",
+    )
+    parser.add_argument(
+        "--plan-db",
+        metavar="PATH",
+        dest="plan_db",
+        help="计划记录库路径（默认读 PLAN_DB_PATH，留空用项目根 var/plans.db）",
+    )
+    parser.add_argument(
+        "--show-tools",
+        action="store_true",
+        dest="show_tools",
+        help="在终端打印每个 LLM 轮次、每次工具调用的参数与受控结果摘要（观察计划执行过程用）",
+    )
+    parser.add_argument(
+        "--show-plan",
+        nargs="?",
+        const="latest",
+        metavar="PLAN_ID",
+        dest="show_plan",
+        help="只读打印计划详情与事件时间线后退出（不传 PLAN_ID 显示最新计划）",
     )
     parser.add_argument(
         "--trace-dump",
@@ -501,6 +550,156 @@ def _resolve_audit_db_path(
     return PROJECT_ROOT / "var" / "audit.db"
 
 
+def _resolve_plan_db_path(
+    args_db: str | None,
+    settings: Settings,
+) -> Path:
+    """按优先级决定计划库路径：命令行 > .env > 项目根 var/plans.db。
+
+    功能点：planning 计划库（SQLite 开发用；结构与迁移见 planning/schema.sql）。
+    """
+    if args_db:
+        return Path(args_db)
+    configured = (settings.plan_db_path or "").strip()
+    if configured:
+        return Path(configured)
+    return PROJECT_ROOT / "var" / "plans.db"
+
+
+def _show_plan(plan_id: str, db_path: Path) -> None:
+    """只读查看计划详情与事件时间线（--show-plan 的独立入口，不进入对话）。
+
+    功能点（planning）：与对话共用 --plan-db > PLAN_DB_PATH > var/plans.db 路径
+    优先级；不传 PLAN_ID 时取计划库中最近更新的计划（不要求它是 active）。
+    """
+    try:
+        store = SqlitePlanStore(db_path)
+    except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
+        print(f"运行失败: {exc}")
+        return
+    try:
+        if plan_id == "latest":
+            plans = store.list_plans(limit=1)
+            plan = plans[0] if plans else None
+        else:
+            plan = store.get_plan(plan_id)
+        if plan is None:
+            if plan_id == "latest":
+                print(f"计划库中还没有计划：{db_path}")
+            else:
+                print(f"未找到计划：{plan_id}（计划库：{db_path}）")
+            return
+        # 关键调用：计划详情 = 步骤状态/验收/观测 + append-only 事件时间线
+        print(render_plan_detail(plan, store.list_events(plan.plan_id)))
+    finally:
+        store.close()
+
+
+def _print_session_plan(
+    plan_store: PlanStore | None,
+    trace_id: str,
+    command: str,
+) -> None:
+    """打印当前会话的计划详情（会话内命令 /plan [PLAN_ID]）。
+
+    功能点（planning）：不带参数取本会话 trace 最近更新的计划（active /
+    completed / cancelled 均可查看）；带 plan_id 时按主键查看。
+    """
+    if plan_store is None:
+        print("当前会话未启用计划库。")
+        return
+    parts = command.split(maxsplit=1)
+    plan_id = parts[1].strip() if len(parts) > 1 else ""
+    if plan_id:
+        plan = plan_store.get_plan(plan_id)
+        if plan is None:
+            print(f"未找到计划：{plan_id}")
+            return
+    else:
+        plans = plan_store.list_plans(limit=1, trace_id=trace_id)
+        if not plans:
+            print("当前会话还没有计划（可先让助手创建计划）。")
+            return
+        plan = plans[0]
+    print(render_plan_detail(plan, plan_store.list_events(plan.plan_id)))
+
+
+def _clip_text(text: str, limit: int) -> str:
+    """单行文本限长：折叠换行后超长截断并追加省略号（工具过程打印用）。"""
+    single = " ".join(text.splitlines())
+    if len(single) <= limit:
+        return single
+    return single[: limit - 3] + "..."
+
+
+def _plan_snapshot_summary(
+    plan: dict[str, Any],
+    *,
+    lead: str | None = None,
+) -> str:
+    """把计划快照压成一行终端摘要（状态/版本/进度/步骤状态/就绪列表）。
+
+    lead 提供摘要头部（create_plan 出参自带的 summary 含 goal 与修订预算），
+    缺省时用快照自身的 plan_id/状态/版本/进度拼一个。
+    """
+    parts = [
+        lead
+        or (
+            f"计划 {plan.get('plan_id', '?')}（{plan.get('status', '?')}，"
+            f"v{plan.get('version', '?')}，进度 {plan.get('completed_steps', 0)}/"
+            f"{plan.get('total_steps', 0)}）"
+        )
+    ]
+    step_bits = " ".join(
+        f"{step.get('id')}={step.get('status')}"
+        for step in (plan.get("steps") or [])
+        if isinstance(step, dict)
+    )
+    if step_bits:
+        parts.append(f"步骤：{step_bits}")
+    ready = plan.get("ready_steps") or []
+    if ready:
+        parts.append("就绪：" + ",".join(str(item) for item in ready))
+    return " ".join(parts)
+
+
+def _format_tool_result(event: ToolExecutionEnd) -> str:
+    """把受控工具结果压成一行终端摘要（--show-tools 打印用）。
+
+    成功：优先给出计划快照摘要 / 业务 summary / message，否则截断 data JSON；
+    失败：给出错误码与可读描述（error.code / error.message）。
+    """
+    try:
+        envelope = json.loads(event.result.content)
+    except (TypeError, ValueError):
+        return _clip_text(event.result.content, TOOL_RESULT_TEXT_LIMIT)
+    if not isinstance(envelope, dict):
+        return _clip_text(event.result.content, TOOL_RESULT_TEXT_LIMIT)
+    if envelope.get("status") == "error":
+        error = envelope.get("error") or {}
+        message = _clip_text(str(error.get("message", "")), TOOL_RESULT_TEXT_LIMIT)
+        return f"ERROR {error.get('code', 'ERROR')}：{message}"
+    data = envelope.get("data")
+    if isinstance(data, dict):
+        plan = data.get("plan")
+        if isinstance(plan, dict):
+            summary = data.get("summary")
+            lead = (
+                summary.strip()
+                if isinstance(summary, str) and summary.strip()
+                else None
+            )
+            return _plan_snapshot_summary(plan, lead=lead)
+        if plan is None and "events" in data:
+            return "当前会话还没有计划"
+        if isinstance(data.get("message"), str) and data["message"]:
+            return _clip_text(data["message"], TOOL_RESULT_TEXT_LIMIT)
+    return "ok " + _clip_text(
+        json.dumps(data, ensure_ascii=False, default=str),
+        TOOL_RESULT_TEXT_LIMIT,
+    )
+
+
 def _make_store_gate(
     store: ApprovalStore,
     chain: ToolChain,
@@ -550,7 +749,7 @@ def _print_banner(settings: Settings, model: str, chain: ToolChain) -> None:
             f"因权限白名单被摘除 {len(chain.grants.denied)} 个工具"
             f"（用 --list-tools 查看完整清单）"
         )
-    print("有副作用的操作会先向你确认；输入 exit 退出。")
+    print("有副作用的操作会先向你确认；输入 /plan 查看计划；输入 exit 退出。")
 
 
 def _make_sigint_handler(
@@ -590,14 +789,18 @@ class _StreamPrinter:
     通过 ``agent.run(user_input, on_event=printer.on_event)`` 订阅事件：
     - message_update：打印一段增量文本，行首时先补 ``助手> `` 前缀；
     - message_end / message_discarded（仅 assistant）：一轮输出结束，
-      行未收则换行，下一轮重新打印前缀。
+      行未收则换行，下一轮重新打印前缀；
+    - show_tools=True 时额外打印：
+      - turn_start / turn_end：``[轮次 N]`` 与 ``[轮次 N 结束] stop_reason=… 工具结果=N``；
+      - tool_execution_start / end：``[工具] 名称 参数`` 与 ``[工具结果] 名称 受控结果摘要``。
     """
 
-    __slots__ = ("_line_open", "_wrote_any")
+    __slots__ = ("_line_open", "_wrote_any", "_show_tools")
 
-    def __init__(self) -> None:
+    def __init__(self, *, show_tools: bool = False) -> None:
         self._line_open = False
         self._wrote_any = False
+        self._show_tools = show_tools
 
     @property
     def wrote_any(self) -> bool:
@@ -613,6 +816,47 @@ class _StreamPrinter:
             and event.message.get("role") == "assistant"
         ):
             self._close_line()
+        elif self._show_tools and isinstance(event, TurnStart):
+            self._print_turn_start(event)
+        elif self._show_tools and isinstance(event, TurnEnd):
+            self._print_turn_end(event)
+        elif self._show_tools and isinstance(event, ToolExecutionStart):
+            self._print_tool_start(event)
+        elif self._show_tools and isinstance(event, ToolExecutionEnd):
+            self._print_tool_end(event)
+
+    def _print_turn_start(self, event: TurnStart) -> None:
+        """打印一轮 LLM 推理开始（--show-tools）：标出轮次编号边界。"""
+        self._close_line()
+        print(f"[轮次 {event.round_no}]", flush=True)
+
+    def _print_turn_end(self, event: TurnEnd) -> None:
+        """打印一轮 LLM 推理结束摘要（--show-tools）：stop_reason / 工具结果数 / 错误。"""
+        self._close_line()
+        parts = [f"[轮次 {event.round_no} 结束]"]
+        if event.stop_reason:
+            parts.append(f"stop_reason={event.stop_reason}")
+        if event.tool_results:
+            parts.append(f"工具结果={len(event.tool_results)}")
+        if event.error:
+            parts.append(f"error={event.error}")
+        print(" ".join(parts), flush=True)
+
+    def _print_tool_start(self, event: ToolExecutionStart) -> None:
+        """打印一次工具调用的参数（--show-tools）：先收行，再单行输出。"""
+        self._close_line()
+        args_text = _clip_text(
+            json.dumps(dict(event.args), ensure_ascii=False, default=str),
+            TOOL_ARG_TEXT_LIMIT,
+        )
+        print(f"[工具] {event.tool_name} {args_text}", flush=True)
+
+    def _print_tool_end(self, event: ToolExecutionEnd) -> None:
+        """打印一次工具调用的受控结果摘要（--show-tools）。"""
+        print(
+            f"[工具结果] {event.tool_name} {_format_tool_result(event)}",
+            flush=True,
+        )
 
     def _write(self, delta: str) -> None:
         """打印一段增量文本；行首时先补上助手前缀。"""
@@ -629,11 +873,22 @@ class _StreamPrinter:
             self._line_open = False
 
 
-async def _repl(agent: AgentLoop, prompting: _PromptState | None = None) -> None:
+async def _repl(
+    agent: AgentLoop,
+    prompting: _PromptState | None = None,
+    *,
+    plan_store: PlanStore | None = None,
+    trace_id: str = "",
+    show_tools: bool = False,
+) -> None:
     """跑交互式对话循环。
 
     运行中按 Ctrl+C 中止本轮（信号经 abort 传到 handler，立即中断），
     空闲（等待输入）时按 Ctrl+C 退出。
+
+    功能点（planning / 观测）：会话内命令 ``/plan [PLAN_ID]`` 只读查看计划详情
+    （步骤状态 + 观测证据 + 事件时间线）；show_tools=True 时 _StreamPrinter 额外
+    打印每次工具调用的参数与受控结果摘要。
     """
     if prompting is None:
         prompting = _PromptState()
@@ -668,11 +923,17 @@ async def _repl(agent: AgentLoop, prompting: _PromptState | None = None) -> None
                 agent.reset()
                 print("已重置会话。")
                 continue
+            if user_input == PLAN_COMMAND or user_input.startswith(
+                PLAN_COMMAND + " "
+            ):
+                # 关键调用：会话内查看计划（只读，不改对话历史与计划状态）
+                _print_session_plan(plan_store, trace_id, user_input)
+                continue
             if not user_input:
                 continue
 
             turn_active = True
-            printer = _StreamPrinter()
+            printer = _StreamPrinter(show_tools=show_tools)
             try:
                 outcome = await agent.run(
                     user_input,
@@ -722,6 +983,8 @@ async def _agent_session(
     audit_store: AuditStore | None = None,
     audit_spool_path: Path | None = None,
     trace_dump_path: Path | None = None,
+    plan_store: PlanStore | None = None,
+    show_tools: bool = False,
 ) -> None:
     """Agent 模式：挂载工具链并进入交互对话。
 
@@ -730,6 +993,12 @@ async def _agent_session(
     AgentLoopOptions（模型调用/结果治理/上下文写回/终止判定），共享同一
     trace_id；会话退出时经 stack.flush() 补写双审计 spool，并在指定
     trace_dump_path 时经 stack.dump_trace() 导出 trace。
+
+    功能点（planning）：plan_store 非 None 时：
+    - 工具链选项补上 plan_llm（create_plan/replan 内部拆解步骤用同一客户端）；
+    - AgentLoop 每轮通过 plan_context_provider 把活跃计划进度卡临时拼进 system；
+    - ProgressGuard.plan_probe 用「已完成步骤数」作为计划推进游标；
+    - 系统提示词切换为 PLANNING_SYSTEM_PROMPT（含规划规则）。
     """
     _, _, model = settings.resolve_llm()
 
@@ -752,6 +1021,9 @@ async def _agent_session(
                 decision_auditor=stack.decision_auditor,
                 execution_auditor=stack.execution_auditor,
                 trace_sink=stack.trace_sink,
+                # 功能点（planning）：create_plan / replan 内部拆解步骤复用
+                # 同一个 LLM 客户端（同一配额账本与重试网关）
+                plan_llm=llm,
             ),
         ) as chain:
             if not chain.tool_names:
@@ -763,12 +1035,21 @@ async def _agent_session(
             gate = _make_store_gate(approval_store, chain, prompt_state)
             # 护栏：无进展护栏（ProgressGuard）先判死循环（连续无进展 → NO_PROGRESS），
             # 轮次上限（MaxRoundsGuard）兜底；finalize 走严格模式映射
+            # 功能点（planning）：plan_probe 返回活跃计划的已完成步骤数，
+            # 步骤完成即强进展，避免多步计划被误判为无进展死循环
+            plan_probe = (
+                make_plan_probe(plan_store, trace_id=chain.context.trace_id)
+                if plan_store is not None
+                else None
+            )
             guard = LoopGuard(
                 [
                     ProgressGuard(
-                        stagnation_window=settings.agent_stagnation_window
+                        stagnation_window=settings.agent_stagnation_window,
+                        plan_probe=plan_probe,
                     ),
-                    MaxRoundsGuard(),
+                    # 轮次上限读配置 AGENT_MAX_ROUNDS（planning 场景需要更多轮）
+                    MaxRoundsGuard(settings.agent_max_rounds),
                 ]
             )
             agent = AgentLoop(
@@ -777,7 +1058,13 @@ async def _agent_session(
                 chain.runtime,
                 chain.context,
                 options=AgentLoopOptions(
-                    system_prompt=DEFAULT_SYSTEM_PROMPT,
+                    # 功能点（planning）：挂了计划库时启用 planning 规则提示词；
+                    # 每轮把当前活跃计划的进度卡临时拼进 system 前缀（不写历史）
+                    system_prompt=(
+                        PLANNING_SYSTEM_PROMPT
+                        if plan_store is not None
+                        else DEFAULT_SYSTEM_PROMPT
+                    ),
                     model=model,
                     approver=gate,
                     confirmer=gate,
@@ -795,10 +1082,25 @@ async def _agent_session(
                         if settings.agent_context_budget_chars > 0
                         else None
                     ),
+                    # 功能点（planning）：每轮提供「当前计划状态」进度卡
+                    plan_context_provider=(
+                        make_plan_context_provider(
+                            plan_store,
+                            trace_id=chain.context.trace_id,
+                        )
+                        if plan_store is not None
+                        else None
+                    ),
                 ),
             )
             _print_banner(settings, model, chain)
-            await _repl(agent, prompt_state)
+            await _repl(
+                agent,
+                prompt_state,
+                plan_store=plan_store,
+                trace_id=chain.context.trace_id,
+                show_tools=show_tools,
+            )
     finally:
         # 功能点：退出前 flush 双审计补偿队列（在 audit_store 关闭前补写）
         stack.flush()
@@ -901,6 +1203,11 @@ def main(argv: list[str] | None = None) -> None:
             asyncio.run(_ping(settings))
         return
 
+    if args.show_plan is not None:
+        # 功能点（planning）：--show-plan 只读查看计划库，不进入对话、不调 LLM
+        _show_plan(args.show_plan, _resolve_plan_db_path(args.plan_db, settings))
+        return
+
     include_local, include_mcp = _resolve_modes(args)
     toolchain_options = _build_toolchain_options(
         args,
@@ -909,71 +1216,97 @@ def main(argv: list[str] | None = None) -> None:
         include_mcp=include_mcp,
     )
 
-    if args.list_tools:
+    # 功能点（planning）：只要本次会话会挂工具（--list-tools / 本地 / MCP）
+    # 就创建计划库；--chat-only 纯对话不挂计划工具，不创建。
+    # 路径优先级：--plan-db > PLAN_DB_PATH > 项目根 var/plans.db。
+    plan_store: PlanStore | None = None
+    if args.list_tools or include_local or include_mcp:
         try:
-            asyncio.run(_list_tools(toolchain_options, args.mcp_config))
-        except (ConfigurationError, ValueError) as exc:
-            print(f"配置错误: {exc}")
+            plan_store = SqlitePlanStore(
+                _resolve_plan_db_path(args.plan_db, settings)
+            )
         except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
             print(f"运行失败: {exc}")
-        return
-
-    if not include_local and not include_mcp:
-        # --chat-only：纯对话，走异步 provider
-        try:
-            asyncio.run(_chat(settings))
-        except (ConfigurationError, ValueError, NotImplementedError) as exc:
-            print(f"配置错误: {exc}")
-        return
-
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    # httpx 的 INFO 日志会把每次请求都打出来，对交互式对话太吵
-    for noisy in ("httpx", "httpx2", "httpcore"):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
-    try:
-        store = SqliteApprovalStore(
-            _resolve_approval_db_path(args.approval_db, settings)
+            return
+        # 把计划库挂到工具链选项：build_toolchain 据此挂载七个计划工具，
+        # 并给 finish_task 注入「活跃计划未完成则拒绝收束」的业务预检查
+        toolchain_options = replace(
+            toolchain_options,
+            plan_store=plan_store,
+            plan_max_revisions=settings.agent_plan_max_revisions,
         )
-    except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
-        print(f"运行失败: {exc}")
-        return
 
-    # 审计存储（功能点：决策/执行双审计同库分表；AUDIT_ENABLED=false 时不落库）
-    audit_store: AuditStore | None = None
-    audit_spool_path: Path | None = None
-    if settings.audit_enabled:
-        try:
-            audit_db_path = _resolve_audit_db_path(args.audit_db, settings)
-            audit_store = SqliteAuditStore(audit_db_path)
-            # 补偿队列落盘路径：仅文件库需要（:memory: 时仅在内存暂存）
-            if str(audit_db_path) != ":memory:":
-                audit_spool_path = audit_db_path.with_suffix(".spool.jsonl")
-        except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
-            print(f"运行失败: {exc}")
-            store.close()
+    try:
+        if args.list_tools:
+            try:
+                asyncio.run(_list_tools(toolchain_options, args.mcp_config))
+            except (ConfigurationError, ValueError) as exc:
+                print(f"配置错误: {exc}")
+            except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
+                print(f"运行失败: {exc}")
             return
 
-    trace_dump_path = Path(args.trace_dump) if args.trace_dump else None
-    try:
-        asyncio.run(
-            _agent_session(
-                settings,
-                toolchain_options,
-                args.mcp_config,
-                store,
-                audit_store,
-                audit_spool_path,
-                trace_dump_path,
+        if not include_local and not include_mcp:
+            # --chat-only：纯对话，走异步 provider
+            try:
+                asyncio.run(_chat(settings))
+            except (ConfigurationError, ValueError, NotImplementedError) as exc:
+                print(f"配置错误: {exc}")
+            return
+
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+        # httpx 的 INFO 日志会把每次请求都打出来，对交互式对话太吵
+        for noisy in ("httpx", "httpx2", "httpcore"):
+            logging.getLogger(noisy).setLevel(logging.WARNING)
+        try:
+            store = SqliteApprovalStore(
+                _resolve_approval_db_path(args.approval_db, settings)
             )
-        )
-    except (ConfigurationError, ValueError, NotImplementedError) as exc:
-        print(f"配置错误: {exc}")
-    except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
-        print(f"运行失败: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
+            print(f"运行失败: {exc}")
+            return
+
+        # 审计存储（功能点：决策/执行双审计同库分表；AUDIT_ENABLED=false 时不落库）
+        audit_store: AuditStore | None = None
+        audit_spool_path: Path | None = None
+        if settings.audit_enabled:
+            try:
+                audit_db_path = _resolve_audit_db_path(args.audit_db, settings)
+                audit_store = SqliteAuditStore(audit_db_path)
+                # 补偿队列落盘路径：仅文件库需要（:memory: 时仅在内存暂存）
+                if str(audit_db_path) != ":memory:":
+                    audit_spool_path = audit_db_path.with_suffix(".spool.jsonl")
+            except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
+                print(f"运行失败: {exc}")
+                store.close()
+                return
+
+        trace_dump_path = Path(args.trace_dump) if args.trace_dump else None
+        try:
+            asyncio.run(
+                _agent_session(
+                    settings,
+                    toolchain_options,
+                    args.mcp_config,
+                    store,
+                    audit_store,
+                    audit_spool_path,
+                    trace_dump_path,
+                    plan_store=plan_store,
+                    show_tools=bool(args.show_tools),
+                )
+            )
+        except (ConfigurationError, ValueError, NotImplementedError) as exc:
+            print(f"配置错误: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 顶层入口，不给用户看堆栈
+            print(f"运行失败: {exc}")
+        finally:
+            store.close()
+            if audit_store is not None:
+                audit_store.close()
     finally:
-        store.close()
-        if audit_store is not None:
-            audit_store.close()
+        if plan_store is not None:
+            plan_store.close()
 
 
 if __name__ == "__main__":

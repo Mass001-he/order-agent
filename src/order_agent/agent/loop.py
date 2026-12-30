@@ -285,6 +285,8 @@ class AgentLoop:
         self._quota = opts.quota
         self._finish_turn = opts.finish_turn
         self._finalize_hook = opts.finalize
+        # 功能点（planning）：每轮取最新计划进度卡的钩子（不写入历史消息）
+        self._plan_context_provider = opts.plan_context_provider
         self._messages: list[Message] = []
         # ---- 治理 / 审计 / 观测 / 上下文预算装配（功能点：v2 链路）----
         self._trace_sink: TraceSink = opts.trace_sink or NoopTraceSink()
@@ -1248,6 +1250,15 @@ class AgentLoop:
             包含最新快照、工具声明与执行上下文的上下文对象。
         """
         snapshot = self._current_snapshot()
+        # 功能点（planning）：每轮组装上下文时刷新计划进度卡（由装配层注入
+        # 的 plan_context_provider 提供；失败只告警不打断主循环）
+        plan_context: str | None = None
+        if self._plan_context_provider is not None:
+            try:
+                plan_context = self._plan_context_provider()
+            except Exception:  # noqa: BLE001 - 计划卡是辅助上下文，失败即降级
+                logger.warning("plan_context_provider_failed")
+                plan_context = None
         return RoundContext(
             snapshot=snapshot,
             tools=snapshot.provider_tools(),
@@ -1257,6 +1268,7 @@ class AgentLoop:
                 signal=signal,
                 round_no=round_no,
             ),
+            plan_context=plan_context,
         )
 
     def _current_snapshot(self) -> ToolSnapshot:

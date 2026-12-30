@@ -48,6 +48,10 @@ LLM_ENV_KEYS = (
     "AUDIT_ENABLED",
     "AUDIT_DB_PATH",
     "AUDIT_LOW_RISK_DEGRADE",
+    # 计划层 / 轮次配置相关，避免本机配置污染测试
+    "AGENT_MAX_ROUNDS",
+    "AGENT_PLAN_MAX_REVISIONS",
+    "PLAN_DB_PATH",
 )
 
 
@@ -61,6 +65,7 @@ def isolated_llm_env(
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("APPROVAL_DB_PATH", str(tmp_path / "approvals.db"))
     monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "audit.db"))
+    monkeypatch.setenv("PLAN_DB_PATH", str(tmp_path / "plans.db"))
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

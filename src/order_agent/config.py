@@ -152,9 +152,17 @@ class Settings(BaseModel):
     # 无进展护栏：连续多少轮没有实质进展（新事实/文件变化/测试改善/计划推进）
     # 就判定为死循环并叫停
     agent_stagnation_window: int = 2
+    # 单轮次最大推理轮数（MaxRoundsGuard 兜底；planning 场景需要更多轮）
+    agent_max_rounds: int = 12
     # 审批记录库（SQLite 开发用；生产建议 PostgreSQL，理由见 approvals/store.py）
     # 留空则用项目根下的 var/approvals.db
     approval_db_path: str | None = None
+
+    # ---- 计划层 planning（功能点：显式计划 / DAG 步骤 / 修订预算）----
+    # 计划库路径（SQLite 开发用）；留空则用项目根下的 var/plans.db
+    plan_db_path: str | None = None
+    # 每个计划的默认修订预算（patch_plan / replan 次数上限，防止无限改计划）
+    agent_plan_max_revisions: int = 2
 
     # ---- 结果治理（功能点：Raw -> Controlled 统一关卡默认值）----
     # 单条工具结果的字符预算默认上限（按工具可在 ToolPolicy 覆盖）
