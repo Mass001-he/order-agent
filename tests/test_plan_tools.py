@@ -36,7 +36,7 @@ from order_agent.planning import (
     build_plan_tools,
     completed_count,
     make_finish_task_plan_gate,
-    make_plan_context_provider,
+    make_plan_context_transform,
     make_plan_probe,
     plan_summary,
     ready_step_ids,
@@ -1282,13 +1282,18 @@ def test_ready_steps_snapshot_and_card_rendering() -> None:
     assert render_card(None) is None
 
 
-def test_plan_context_provider_and_plan_probe() -> None:
-    """进度卡提供方按 trace 取活跃计划；plan_probe 返回已完成步骤数。"""
+def test_plan_context_transform_and_plan_probe() -> None:
+    """进度卡变换按 trace 取活跃计划；plan_probe 返回已完成步骤数。"""
     store = InMemoryPlanStore()
-    provider = make_plan_context_provider(store, trace_id="trace-1")
+    transform = make_plan_context_transform(store, trace_id="trace-1")
     probe = make_plan_probe(store, trace_id="trace-1")
+    base: list[Message] = [
+        {"role": "system", "content": "base"},
+        {"role": "user", "content": "你好"},
+    ]
 
-    assert provider() is None
+    # 无活跃计划：不注入进度卡（原样返回新列表）
+    assert transform(base, None) == base  # type: ignore[arg-type]
     assert probe(None) is None  # type: ignore[arg-type]
 
     plan = store.create_plan(
@@ -1296,8 +1301,11 @@ def test_plan_context_provider_and_plan_probe() -> None:
         steps=[_spec("s1"), _spec("s2", depends_on=("s1",))],
         trace_id="trace-1",
     )
-    card = provider()
-    assert card is not None and plan.plan_id in card
+    injected = transform(base, None)  # type: ignore[arg-type]
+    assert len(injected) == 2
+    system_content = injected[0]["content"]
+    assert plan.plan_id in system_content
+    assert "当前计划状态" in system_content
     assert probe(None) == 0  # type: ignore[arg-type]
 
     store.start_step(plan.plan_id, "s1")
@@ -1305,7 +1313,8 @@ def test_plan_context_provider_and_plan_probe() -> None:
     assert probe(None) == 1  # type: ignore[arg-type]
 
     # 其它 trace 看不到这个计划
-    assert make_plan_context_provider(store, trace_id="trace-other")() is None
+    other = make_plan_context_transform(store, trace_id="trace-other")
+    assert other(base, None) == base  # type: ignore[arg-type]
     assert make_plan_probe(store, trace_id="trace-other")(None) is None  # type: ignore[arg-type]
 
 

@@ -1,14 +1,17 @@
-"""上下文预算压缩：模型调用前把最旧的 tool 消息压缩为占位 JSON。
+"""上下文预算变换：模型调用前把最旧的 tool 消息压缩为占位 JSON。
 
-功能点（v2 结果治理链路 · 上下文预算）：
-- 模型调用前统计 messages 中 role="tool" 消息的 content 总字符数；
+功能点（v2 结果治理链路 · 上下文预算 / 通用 context transform hook）：
+- 作为 AgentLoop 的上下文变换钩子（hooks.context_transforms 的内置实现），
+  每次模型调用前统计本轮请求视图中 role="tool" 消息的 content 总字符数；
 - 超出 ``max_chars`` 时，按"最旧优先"的确定性顺序把 tool 消息压缩为
   占位 JSON（``{"status": "compacted", "data": null, "meta": {...}}``），
   直到总长度回到预算之内；
 - 压缩**只改写 content、不删除消息**：assistant 的 tool_calls 与 tool 回执
   的配对关系保持不变（上游要求每个 tool_call 都有对应回执）；
-- 不调用模型（确定性压缩），每次压缩写一条 context_compaction 决策审计
-  并打一条 context_compaction trace span；
+- 视图级压缩：只改本轮请求视图（hook 入参已是隔离副本），不写持久历史；
+- 不调用模型（确定性压缩），每条首次发生的压缩写一条 context_compaction
+  决策审计并打一条 context_compaction trace span（同一 (tool_call_id, 压缩前
+  摘要) 只落一次，避免每轮重复留证）；
 - 占位 JSON 比原 content 更长时跳过该条（避免越压越大）。
 
 约束：本模块不依赖 agent.loop，避免循环依赖；审计/trace 失败只告警，
@@ -20,11 +23,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from ..audit.decision import DecisionAuditor
 from ..llm.contracts import Message
 from ..trace.contracts import SPAN_CONTEXT_COMPACTION, TraceSink
+from .contracts import RoundContext
+from .hooks import ContextTransform
 
 logger = logging.getLogger(__name__)
 
@@ -99,38 +106,42 @@ def _placeholder(tool_name: str, original_chars: int) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def apply_context_budget(
+@dataclass(frozen=True, slots=True)
+class CompactedTool:
+    """一条被上下文预算压缩的 tool 消息事实（功能点：压缩留证）。
+
+    Attributes:
+        tool_call_id: 被压缩回执的 tool_call_id。
+        tool_name: 对应工具名（索引不到时为空串）。
+        before: 压缩前 content。
+        after: 压缩后占位 JSON。
+    """
+
+    tool_call_id: str
+    tool_name: str
+    before: str
+    after: str
+
+
+def compact_tool_messages(
     messages: list[Message],
     *,
     max_chars: int | None,
-    trace_id: str = "",
-    decision_auditor: DecisionAuditor | None = None,
-    trace: TraceSink | None = None,
-    round_no: int | None = None,
-    user_id: str = "",
-    tenant_id: str = "",
-) -> int:
-    """按字符预算压缩最旧的 tool 消息 content（功能点：上下文预算控制）。
+) -> list[CompactedTool]:
+    """按字符预算压缩最旧的 tool 消息 content（功能点：上下文预算控制核心）。
 
-    模型调用前调用：tool 消息 content 总字符数超过 ``max_chars`` 时，
-    从最旧的 tool 消息开始逐个替换为占位 JSON，直到总长度 <= max_chars。
-    只改 content 不删消息，tool_calls 与回执始终成对。
+    只改 content 不删消息，tool_calls 与回执始终成对；原地改写传入列表，
+    调用方负责传入隔离副本（hook 链已隔离持久历史）。
 
     Args:
-        messages: 对话历史（原地修改 tool 消息的 content）。
+        messages: 消息列表（原地修改 tool 消息 content）。
         max_chars: tool 消息 content 的总字符预算；None 或 <=0 表示不压缩。
-        trace_id: 追踪 ID（写入决策审计与 span）。
-        decision_auditor: 决策审计器；None 时只压缩不落决策审计。
-        trace: trace 落点；None 时不打 span。
-        round_no: 所属轮次编号。
-        user_id: 会话用户标识。
-        tenant_id: 会话租户标识。
 
     Returns:
-        被压缩的 tool 消息条数（0 表示未发生压缩）。
+        被压缩消息的明细列表（按压缩顺序）；空列表表示未发生压缩。
     """
     if max_chars is None or max_chars <= 0:
-        return 0
+        return []
 
     total = 0
     for message in messages:
@@ -139,11 +150,10 @@ def apply_context_budget(
             if isinstance(content, str):
                 total += len(content)
     if total <= max_chars:
-        return 0
+        return []
 
-    original_total = total
     name_index = _tool_name_index(messages)
-    compacted_count = 0
+    compacted: list[CompactedTool] = []
 
     for message in messages:
         if total <= max_chars:
@@ -162,30 +172,85 @@ def apply_context_budget(
             continue
         message["content"] = new_content
         total -= len(old_content) - len(new_content)
-        compacted_count += 1
-        _audit_compaction(
-            decision_auditor=decision_auditor,
-            trace_id=trace_id,
-            round_no=round_no,
-            user_id=user_id,
-            tenant_id=tenant_id,
-            tool_call_id=tool_call_id,
-            tool_name=tool_name,
-            before=old_content,
-            after=new_content,
+        compacted.append(
+            CompactedTool(
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                before=old_content,
+                after=new_content,
+            )
         )
+    return compacted
 
-    if compacted_count > 0:
-        freed = original_total - total
+
+def make_context_budget_transform(
+    *,
+    max_chars: int | None,
+    trace_id: str = "",
+    decision_auditor: DecisionAuditor | None = None,
+    trace: TraceSink | None = None,
+    user_id: str = "",
+    tenant_id: str = "",
+) -> ContextTransform:
+    """构造上下文预算变换钩子（功能点：上下文预算控制 / context transform）。
+
+    每轮调模型前把本轮请求视图中最旧的 tool 消息压缩为占位 JSON；
+    同一 (tool_call_id, 压缩前内容摘要) 的审计与 span 只落一次，避免每轮
+    重复留证；max_chars 为 None 或 <=0 时是恒等变换（只返回隔离副本）。
+
+    Args:
+        max_chars: tool 消息 content 的总字符预算；None 或 <=0 表示不压缩。
+        trace_id: 追踪 ID（写入决策审计与 span）。
+        decision_auditor: 决策审计器；None 时只压缩不落决策审计。
+        trace: trace 落点；None 时不打 span。
+        user_id: 会话用户标识。
+        tenant_id: 会话租户标识。
+
+    Returns:
+        上下文变换钩子（同步 callable：messages, round_ctx -> 新消息列表）。
+    """
+    audited: set[tuple[str, str]] = set()
+
+    def transform(
+        messages: Sequence[Message], round_ctx: RoundContext
+    ) -> list[Message]:
+        # 功能点：视图隔离——只压缩本轮请求副本，不改写持久历史
+        view: list[Message] = [dict(message) for message in messages]
+        compacted = compact_tool_messages(view, max_chars=max_chars)
+        fresh: list[CompactedTool] = []
+        for record in compacted:
+            key = (record.tool_call_id, _sha256(record.before))
+            if key in audited:
+                continue
+            audited.add(key)
+            fresh.append(record)
+        if not fresh:
+            return view
+        round_no = round_ctx.context.round_no
+        # 功能点：首次发生的压缩落决策审计 + trace span（按轮次标注）
+        for record in fresh:
+            _audit_compaction(
+                decision_auditor=decision_auditor,
+                trace_id=trace_id,
+                round_no=round_no,
+                user_id=user_id,
+                tenant_id=tenant_id,
+                tool_call_id=record.tool_call_id,
+                tool_name=record.tool_name,
+                before=record.before,
+                after=record.after,
+            )
         _emit_span(
             trace=trace,
             trace_id=trace_id,
             round_no=round_no,
-            compacted_count=compacted_count,
-            freed_chars=freed,
-            max_chars=max_chars,
+            compacted_count=len(fresh),
+            freed_chars=sum(len(r.before) - len(r.after) for r in fresh),
+            max_chars=max_chars if max_chars is not None else 0,
         )
-    return compacted_count
+        return view
+
+    return transform
 
 
 def _audit_compaction(
@@ -264,4 +329,9 @@ def _emit_span(
         logger.warning("trace_span_failed name=context_compaction")
 
 
-__all__ = ["COMPACTION_REASON", "apply_context_budget"]
+__all__ = [
+    "COMPACTION_REASON",
+    "CompactedTool",
+    "compact_tool_messages",
+    "make_context_budget_transform",
+]

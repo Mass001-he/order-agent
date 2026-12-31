@@ -23,6 +23,7 @@ import pytest
 
 from order_agent.agent import (
     CODE_NO_PROGRESS,
+    AgentHooks,
     AgentLoop,
     AgentLoopOptions,
     GuardVerdict,
@@ -666,7 +667,10 @@ def test_loop_stops_with_no_progress_after_repeated_identical_calls() -> None:
             return None
 
     guard = LoopGuard([_Recorder(), ProgressGuard(), MaxRoundsGuard(10)])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
 
     result = asyncio.run(agent.run("查位置"))
 
@@ -695,7 +699,10 @@ def test_new_fact_after_one_stagnant_round_resets_and_continues() -> None:
         ]
     )
     guard = LoopGuard([ProgressGuard(), MaxRoundsGuard()])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
 
     result = asyncio.run(agent.run("了解一下我"))
 
@@ -714,7 +721,10 @@ def test_max_rounds_still_caps_when_progress_guard_passes() -> None:
         ]
     )
     guard = LoopGuard([ProgressGuard(), MaxRoundsGuard(2)])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
 
     result = asyncio.run(agent.run("查位置"))
 

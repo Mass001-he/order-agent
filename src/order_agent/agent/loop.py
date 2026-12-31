@@ -3,15 +3,18 @@
 一轮对话的形状：
     LLM -> (纯文本 | tool_calls) -> 执行工具 -> 回填 tool 消息 -> 继续下一轮
 
-职责边界（纯内核，不含业务）：
+职责边界（纯内核，不含业务；业务扩展只接 hooks，不改本模块）：
 - 本模块只负责"把轮次跑起来"：维护消息历史、驱动 LLM 与工具、保证事件闭合、
-  判定循环如何停止；
+  统一终止收尾、判定循环如何停止；
 - 不内置 system prompt：需要时由装配层通过 AgentLoopOptions(system_prompt=...)
   显式传入（默认 prompt 见 agent/prompts.py，由 main.py 选取）；
-- 不设最大轮次：轮次上限等"什么时候该停"的决策通过 options.finish_turn 钩子
-  交给可插拔护栏（见 agent/guard.py 的 LoopGuard / MaxRoundsGuard）；
-- 不直接拼对外结果：原始停止事实（LoopResult）经 options.finalize 钩子映射为
-  对外 RunOutcome（默认严格映射见 guard.finalize_outcome）。
+- 不设最大轮次：轮次上限等"什么时候该停"的决策通过 hooks.finish_turn 交给
+  可插拔护栏（见 agent/guard.py 的 LoopGuard / MaxRoundsGuard）；
+- 不直接拼对外结果：原始停止事实（LoopResult）经 hooks.finalize 映射为
+  对外 RunOutcome（默认严格映射见 guard.finalize_outcome）；
+- 不内置业务上下文：每轮调模型前的上下文变换（计划进度卡、上下文预算压缩、
+  RAG 注入等）统一通过 hooks.context_transforms 串行链注入请求视图
+  （对齐 pi 的 transformContext：只改请求副本，不改持久历史）。
 
 完成契约（严格模式：自然停不算完成）：
 - stop / tool_use：LLM 正常终态；无工具调用即自然停（stop_kind="natural"，
@@ -35,8 +38,10 @@ v2 结果治理链路（功能点）：
   context_write / context_compaction / termination / deliverable_acceptance；
 - 观测面打 trace span：agent_run / turn / model_call / tool_dispatch /
   context_write / termination（决策/治理/执行 span 由各自组件打点）；
-- 上下文预算：模型调用前按 options.context_budget_chars 把最旧的 tool 消息
-  压缩为占位 JSON（实现见 agent/context_budget.py）；
+- 上下文预算：make_context_budget_transform 作为内置上下文变换钩子，把本轮
+  请求视图里最旧的 tool 消息压缩为占位 JSON（实现见 agent/context_budget.py）；
+- 终止收尾：所有停止出口（自然停 / terminal / 护栏 / 中止 / 异常）统一走
+  record_termination + settle 链路，保证审计 / span / 事件 / 结果映射口径一致；
 - 会话 trace_id 贯穿事件流（EventEmitter 自动补全）、决策审计、执行审计与 span。
 
 多轮对话：循环内部维护消息历史，上一轮的 user / assistant / tool 消息会带到下一轮，
@@ -75,11 +80,12 @@ UI 取消按钮 / Ctrl+C 信号处理器）触发。中止后：
 本次 run() 返回的 RunOutcome 与 ``AgentEnd.outcome`` 是同一个对象。
 
 拆分结构（loop.py 只保留编排内核）：
+- agent/hooks.py：AgentHooks 钩子集合 / 上下文变换链 / append_system_context；
 - agent/emitter.py：EventEmitter 事件安全分发（含 trace_id 自动补全）；
 - agent/assistant_stream.py：AssistantStream 流式消息生命周期；
-- agent/context_budget.py：apply_context_budget 上下文预算压缩；
+- agent/context_budget.py：上下文预算变换钩子（make_context_budget_transform）；
 - agent/model_step.py：call_model / decide_after_llm / aborted_turn_exit；
-- agent/options.py：AgentLoopOptions 可选装配项；
+- agent/options.py：AgentLoopOptions 可选装配项（钩子统一收在 options.hooks）；
 - agent/tool_dispatch.py：ToolDispatcher / write_tool_results；
 - agent/guard.py：GuardPolicy / MaxRoundsGuard / LoopGuard / finalize_outcome；
 - agent/progress.py：ProgressGuard 无进展（死循环）护栏；
@@ -127,7 +133,6 @@ from ..trace.contracts import (
     TraceSink,
 )
 from .assistant_stream import AssistantStream
-from .context_budget import apply_context_budget
 from .contracts import (
     CODE_ABORTED,
     CODE_GUARD_ERROR,
@@ -137,6 +142,7 @@ from .contracts import (
     CODE_OUTPUT_TRUNCATED,
     CODE_TASK_COMPLETED,
     LoopResult,
+    RoundContext,
     RunOutcome,
     ToolTermination,
     TurnReport,
@@ -153,8 +159,8 @@ from .events import (
     TurnStart,
 )
 from .guard import finalize_outcome
+from .hooks import AgentHooks, apply_context_transforms
 from .model_step import (
-    RoundContext,
     ToolBatch,
     TurnExit,
     aborted_turn_exit,
@@ -266,13 +272,15 @@ class AgentLoop:
             runtime: 工具运行时，负责八道闸门与执行。
             context: 执行上下文（用户、租户、权限）。
             options: 循环可选装配项（模型名、system 提示词、审批/确认回调、
-                配额账本、护栏钩子、治理/审计/trace/上下文预算等）；
+                配额账本、阶段钩子 hooks、治理/审计/trace 等）；
                 为 None 时全用默认值。
 
         Raises:
             ValueError: 既没有显式传 options.model，客户端也没有 model 属性。
         """
         opts = options or AgentLoopOptions()
+        # 阶段钩子：业务扩展只接 hook，不改 loop（未装配时全部走内核默认行为）
+        hooks = opts.hooks or AgentHooks()
         self._llm = llm
         self._snapshot = snapshot
         self._snapshot_provider = opts.snapshot_provider
@@ -283,12 +291,12 @@ class AgentLoop:
         self._trace_id = context.trace_id or uuid.uuid4().hex
         self._system_prompt = opts.system_prompt
         self._quota = opts.quota
-        self._finish_turn = opts.finish_turn
-        self._finalize_hook = opts.finalize
-        # 功能点（planning）：每轮取最新计划进度卡的钩子（不写入历史消息）
-        self._plan_context_provider = opts.plan_context_provider
+        # ---- 阶段钩子装配（功能点：业务只接 hook，不改 loop）----
+        self._context_transforms = hooks.context_transforms
+        self._finish_turn = hooks.finish_turn
+        self._finalize_hook = hooks.finalize
         self._messages: list[Message] = []
-        # ---- 治理 / 审计 / 观测 / 上下文预算装配（功能点：v2 链路）----
+        # ---- 治理 / 审计 / 观测装配（功能点：v2 链路）----
         self._trace_sink: TraceSink = opts.trace_sink or NoopTraceSink()
         self._decision_auditor: DecisionAuditor = opts.decision_auditor or DecisionAuditor(
             trace=self._trace_sink
@@ -297,7 +305,6 @@ class AgentLoop:
             decision_auditor=self._decision_auditor,
             trace_sink=self._trace_sink,
         )
-        self._context_budget_chars = opts.context_budget_chars
         # 工具分发器：封装同参重试计数、审批/确认双通道、结果治理与 runtime 调用
         self._dispatcher = ToolDispatcher(
             runtime,
@@ -461,8 +468,9 @@ class AgentLoop:
         """跑一轮带工具的对话，返回本轮结果。
 
         循环体按五个阶段组织：
-        1. 组装当前 Context（最新快照 + 工具声明 + 带中止信号的执行上下文）；
-           模型调用前按 context_budget_chars 做上下文预算压缩；
+        1. 组装当前 Context（最新快照 + 工具声明 + 带中止信号的执行上下文），
+           再经 hooks.context_transforms 串行链生成本轮请求视图（非持久化：
+           计划进度卡、上下文预算压缩等业务上下文都在这里注入）；
         2. 调用模型（流式，增量以 message_update 事件流出）；
         3. 分发 Tool Call（含审批/确认/预检/重试预算），结果统一经
            ResultGovernor 治理为受控结果；
@@ -564,46 +572,147 @@ class AgentLoop:
                 },
             )
 
-        def record_abnormal_termination(
-            reason_code: str,
-            stop_kind: str,
+        def record_termination(
             *,
-            verdict: DecisionVerdict = "block",
-            status: Literal["ok", "error"] = "error",
-            error: str = "",
+            stop_kind: str,
+            verdict: DecisionVerdict,
+            reason_code: str,
+            span_status: Literal["ok", "error"],
+            detail: dict[str, Any] | None = None,
+            message: Message | None = None,
+            tool_results: Sequence[ControlledToolResult] = (),
+            stop_reason: LLMStopReason | Literal["error"] | None = None,
+            turn_error: str | None = None,
+            tool_call_id: str = "",
+            tool_name: str = "",
+            termination: ToolTermination | None = None,
+            span_error: str = "",
         ) -> None:
-            """异常/中止路径补落 termination 决策与 span（功能点：终止可观测）。
+            """统一终止留证与轮次闭合（功能点：所有终止出口收敛到一条收尾链路）。
 
-            LLM 异常、任务取消、未预期异常会绕过正常终止判定直接上抛，
-            这里在收束当前轮次前补一条 termination 决策审计与 trace span，
-            保证任何终止路径都有事实记录。
+            落一条 termination 决策审计 +（terminal 时）交付物验收审计 +
+            termination trace span，并闭合当前轮次（turn_end 成对）；
+            正常返回、中止、护栏叫停、异常上抛都走这里，保证审计口径、span
+            属性与事件闭合不因分支漂移。
 
             Args:
+                stop_kind: 终止类型（StopKind 或 llm_error / error）。
+                verdict: 决策结论（accept / block）。
                 reason_code: 机器可读终止原因码。
-                stop_kind: 终止类型（aborted / llm_error / error）。
-                verdict: 决策结论（中止按 accept 收束，失败按 block）。
-                status: trace span 状态。
-                error: 错误摘要（可空）。
+                span_status: termination span 状态（ok / error）。
+                detail: 写入 termination 决策的附加事实（不含 stop_kind 本身）。
+                message: 本轮写入历史的 assistant 消息（用于 turn_end）。
+                tool_results: 本轮受控工具结果（用于 turn_end）。
+                stop_reason: 本轮 LLM 结束原因（写入 turn_end）。
+                turn_error: turn_end 的错误信息（异常收尾用）。
+                tool_call_id: 关联的工具调用 ID（terminal 终止用）。
+                tool_name: 关联的工具名（terminal 终止用）。
+                termination: terminal 工具提交的完成声明（触发交付物验收审计）。
+                span_error: span 的 error 属性（异常终止用；为空不写该属性）。
             """
             round_no = current_round or None
+            # 功能点：终止判定落决策审计（所有出口统一口径）
             self._emit_decision(
                 decision_point="termination",
                 actor="loop",
                 verdict=verdict,
                 reason_code=reason_code,
                 round_no=round_no,
-                detail={"stop_kind": stop_kind, "error": error},
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                detail={"stop_kind": stop_kind, **(detail or {})},
             )
+            # 功能点：交付物验收落决策审计（摘要留证，不落原文）
+            if termination is not None:
+                artifact_digest = _digest_json(termination.artifact or {})
+                artifact_keys = (
+                    sorted(termination.artifact.keys())
+                    if isinstance(termination.artifact, dict)
+                    else []
+                )
+                self._emit_decision(
+                    decision_point="deliverable_acceptance",
+                    actor="loop",
+                    verdict="accept",
+                    reason_code=CODE_TASK_COMPLETED,
+                    round_no=round_no,
+                    tool_call_id=termination.tool_call_id,
+                    tool_name=termination.tool_name,
+                    after_digest=artifact_digest,
+                    detail={
+                        "message": termination.message,
+                        "artifact_keys": artifact_keys,
+                        "artifact_digest": artifact_digest,
+                    },
+                )
+            span_attributes: dict[str, Any] = {
+                "stop_kind": stop_kind,
+                "reason_code": reason_code,
+            }
+            if span_error:
+                span_attributes["error"] = span_error
             self._span(
                 SPAN_TERMINATION,
-                status=status,
+                status=span_status,
                 round_no=round_no,
-                attributes={
-                    "stop_kind": stop_kind,
-                    "reason_code": reason_code,
-                    "error": error,
-                },
+                attributes=span_attributes,
             )
+            close_turn(
+                message,
+                tool_results,
+                stop_reason=stop_reason,
+                error=turn_error,
+            )
+
+        def settle(
+            result: LoopResult,
+            *,
+            verdict: DecisionVerdict,
+            reason_code: str,
+            span_status: Literal["ok", "error"] = "ok",
+            detail: dict[str, Any] | None = None,
+            message: Message | None = None,
+            tool_results: Sequence[ControlledToolResult] = (),
+            stop_reason: LLMStopReason | Literal["error"] | None = None,
+            tool_call_id: str = "",
+            tool_name: str = "",
+            termination: ToolTermination | None = None,
+        ) -> RunOutcome:
+            """统一终止收尾：record_termination + finalize -> RunOutcome。
+
+            功能点：正常停止出口（自然停 / 截断 / 异常终态 / terminal /
+            护栏叫停 / 中止）统一走这一条链路，避免各处手抄审计与事件顺序。
+
+            Args:
+                result: loop 内核给出的原始停止事实。
+                verdict: 决策结论（accept / block）。
+                reason_code: 机器可读终止原因码。
+                span_status: termination span 状态。
+                detail: 写入 termination 决策的附加事实。
+                message: 本轮写入历史的 assistant 消息。
+                tool_results: 本轮受控工具结果。
+                stop_reason: 本轮 LLM 结束原因。
+                tool_call_id: 关联工具调用 ID（terminal 用）。
+                tool_name: 关联工具名（terminal 用）。
+                termination: 完成声明（terminal 用）。
+
+            Returns:
+                经 finalize 映射后的对外 RunOutcome。
+            """
+            record_termination(
+                stop_kind=result.stop_kind,
+                verdict=verdict,
+                reason_code=reason_code,
+                span_status=span_status,
+                detail=detail,
+                message=message,
+                tool_results=tool_results,
+                stop_reason=stop_reason,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                termination=termination,
+            )
+            return self._finalize(result)
 
         try:
             try:
@@ -630,22 +739,15 @@ class AgentLoop:
                     # 同时注入轮次编号 round_no 供决策审计/执行审计标注）
                     round_ctx = self._assemble_round(signal, round_no)
 
-                    # 阶段 1.5：上下文预算压缩（功能点：模型调用前把最旧的 tool
-                    # 消息压缩为占位 JSON，保持配对、不调模型、落决策审计/trace）
-                    if (
-                        self._context_budget_chars is not None
-                        and self._context_budget_chars > 0
-                    ):
-                        apply_context_budget(
-                            self._messages,
-                            max_chars=self._context_budget_chars,
-                            trace_id=self._trace_id,
-                            decision_auditor=self._decision_auditor,
-                            trace=self._trace_sink,
-                            round_no=round_no,
-                            user_id=self._context.user_id,
-                            tenant_id=self._context.tenant_id,
-                        )
+                    # 阶段 1.5：上下文变换链（功能点：通用上下文 hook）
+                    # 每轮调模型前串行执行 hooks.context_transforms（如计划进度卡、
+                    # 上下文预算压缩）：入参是持久历史的隔离副本，返回本轮请求视图，
+                    # 不改写历史；单个 hook 失败由 apply_context_transforms 降级跳过。
+                    request_messages = await apply_context_transforms(
+                        self._context_transforms,
+                        self._messages,
+                        round_ctx,
+                    )
 
                     # 阶段 2：调用模型（流式；增量经 message_update 事件流出）
                     stream = AssistantStream(emitter)
@@ -655,7 +757,7 @@ class AgentLoop:
                         response = await call_model(
                             self._llm,
                             model=self._model,
-                            messages=self._messages,
+                            messages=request_messages,
                             round_ctx=round_ctx,
                             signal=signal,
                             stream=stream,
@@ -700,35 +802,24 @@ class AgentLoop:
                     )
                     current_stream = None
                     if isinstance(decision, TurnExit):
-                        # 自然停 / 中止 / 截断 / 异常：本轮直接收束
-                        # 功能点：终止判定落决策审计 + termination span
+                        # 自然停 / 中止 / 截断 / 异常：本轮统一收尾
+                        # 功能点：终止判定落决策审计 + termination span（settle 统一出口）
                         stop_kind = decision.result.stop_kind
                         reason_code = _TERMINATION_REASON_CODES.get(
                             stop_kind, stop_kind.upper()
                         )
-                        self._emit_decision(
-                            decision_point="termination",
-                            actor="loop",
+                        outcome = settle(
+                            decision.result,
                             verdict="accept",
                             reason_code=reason_code,
-                            round_no=round_no,
-                            detail={"stop_kind": stop_kind},
-                        )
-                        self._span(
-                            SPAN_TERMINATION,
-                            status=(
+                            span_status=(
                                 "ok"
                                 if stop_kind in {"natural", "aborted"}
                                 else "error"
                             ),
-                            round_no=round_no,
-                            attributes={
-                                "stop_kind": stop_kind,
-                                "reason_code": reason_code,
-                            },
+                            message=decision.message,
+                            stop_reason=decision.stop_reason,
                         )
-                        close_turn(decision.message, stop_reason=decision.stop_reason)
-                        outcome = self._finalize(decision.result)
                         return outcome
 
                     # 阶段 3：分发 Tool Call
@@ -846,38 +937,20 @@ class AgentLoop:
                     # 阶段 5（工具阶段后）：中止已落成对回执，安全结束本轮
                     if signal.aborted:
                         abort_reason = signal.reason or "user"
-                        self._emit_decision(
-                            decision_point="termination",
-                            actor="loop",
-                            verdict="block",
-                            reason_code=CODE_ABORTED,
-                            round_no=round_no,
-                            detail={
-                                "stop_kind": "aborted",
-                                "reason": abort_reason,
-                            },
-                        )
-                        self._span(
-                            SPAN_TERMINATION,
-                            status="ok",
-                            round_no=round_no,
-                            attributes={
-                                "stop_kind": "aborted",
-                                "reason_code": CODE_ABORTED,
-                            },
-                        )
-                        close_turn(
-                            decision.assistant_message,
-                            result_controlled,
-                            stop_reason="aborted",
-                        )
-                        outcome = self._finalize(
+                        outcome = settle(
                             LoopResult(
                                 stop_kind="aborted",
                                 rounds_used=round_no,
                                 text="",
                                 abort_reason=abort_reason,
-                            )
+                            ),
+                            verdict="block",
+                            reason_code=CODE_ABORTED,
+                            span_status="ok",
+                            detail={"reason": abort_reason},
+                            message=decision.assistant_message,
+                            tool_results=result_controlled,
+                            stop_reason="aborted",
                         )
                         return outcome
 
@@ -896,57 +969,20 @@ class AgentLoop:
                         stop_reason=decision.stop_reason,
                     )
                     if termination is not None:
-                        self._emit_decision(
-                            decision_point="termination",
-                            actor="loop",
-                            verdict="accept",
-                            reason_code="TOOL_TERMINATE",
-                            round_no=round_no,
-                            tool_call_id=termination.tool_call_id,
-                            tool_name=termination.tool_name,
-                            detail={
-                                "stop_kind": "tool_terminate",
-                                "tool_name": termination.tool_name,
-                            },
-                        )
-                        # 功能点：交付物验收落决策审计（摘要留证，不落原文）
-                        artifact_digest = _digest_json(termination.artifact or {})
-                        artifact_keys = (
-                            sorted(termination.artifact.keys())
-                            if isinstance(termination.artifact, dict)
-                            else []
-                        )
-                        self._emit_decision(
-                            decision_point="deliverable_acceptance",
-                            actor="loop",
-                            verdict="accept",
-                            reason_code=CODE_TASK_COMPLETED,
-                            round_no=round_no,
-                            tool_call_id=termination.tool_call_id,
-                            tool_name=termination.tool_name,
-                            after_digest=artifact_digest,
-                            detail={
-                                "message": termination.message,
-                                "artifact_keys": artifact_keys,
-                                "artifact_digest": artifact_digest,
-                            },
-                        )
-                        self._span(
-                            SPAN_TERMINATION,
-                            status="ok",
-                            round_no=round_no,
-                            attributes={
-                                "stop_kind": "tool_terminate",
-                                "reason_code": "TOOL_TERMINATE",
-                            },
-                        )
-                        outcome = self._finalize(
+                        outcome = settle(
                             LoopResult(
                                 stop_kind="tool_terminate",
                                 rounds_used=round_no,
                                 text=self._termination_text(decision, termination),
                                 termination=termination,
-                            )
+                            ),
+                            verdict="accept",
+                            reason_code="TOOL_TERMINATE",
+                            span_status="ok",
+                            detail={"tool_name": termination.tool_name},
+                            tool_call_id=termination.tool_call_id,
+                            tool_name=termination.tool_name,
+                            termination=termination,
                         )
                         return outcome
 
@@ -967,63 +1003,32 @@ class AgentLoop:
                             logger.exception(
                                 "finish_turn guard failed at round %d", round_no
                             )
-                            self._emit_decision(
-                                decision_point="termination",
-                                actor="loop",
-                                verdict="block",
-                                reason_code=CODE_GUARD_ERROR,
-                                round_no=round_no,
-                                detail={
-                                    "stop_kind": "guard_error",
-                                    "error": str(exc) or type(exc).__name__,
-                                },
-                            )
-                            self._span(
-                                SPAN_TERMINATION,
-                                status="error",
-                                round_no=round_no,
-                                attributes={
-                                    "stop_kind": "guard_error",
-                                    "reason_code": CODE_GUARD_ERROR,
-                                },
-                            )
-                            outcome = self._finalize(
+                            guard_error = str(exc) or type(exc).__name__
+                            outcome = settle(
                                 LoopResult(
                                     stop_kind="guard_error",
                                     rounds_used=round_no,
                                     text="",
-                                    error=str(exc) or type(exc).__name__,
-                                )
+                                    error=guard_error,
+                                ),
+                                verdict="block",
+                                reason_code=CODE_GUARD_ERROR,
+                                span_status="error",
+                                detail={"error": guard_error},
                             )
                             return outcome
                         if verdict is not None and verdict.action == "end":
-                            self._emit_decision(
-                                decision_point="termination",
-                                actor="loop",
-                                verdict="block",
-                                reason_code=verdict.code,
-                                round_no=round_no,
-                                detail={
-                                    "stop_kind": "policy_stop",
-                                    "message": verdict.message,
-                                },
-                            )
-                            self._span(
-                                SPAN_TERMINATION,
-                                status="ok",
-                                round_no=round_no,
-                                attributes={
-                                    "stop_kind": "policy_stop",
-                                    "reason_code": verdict.code,
-                                },
-                            )
-                            outcome = self._finalize(
+                            outcome = settle(
                                 LoopResult(
                                     stop_kind="policy_stop",
                                     rounds_used=round_no,
                                     text="",
                                     verdict=verdict,
-                                )
+                                ),
+                                verdict="block",
+                                reason_code=verdict.code,
+                                span_status="ok",
+                                detail={"message": verdict.message},
                             )
                             return outcome
                     # 护栏放行（或未装配护栏）：默认调度继续下一轮
@@ -1057,14 +1062,16 @@ class AgentLoop:
                         stream=current_stream or AssistantStream(emitter),
                     )
                     current_stream = None
-                    record_abnormal_termination(
-                        CODE_ABORTED,
-                        "aborted",
+                    record_termination(
+                        stop_kind="aborted",
                         verdict="accept",
-                        status="ok",
-                        error=str(exc),
+                        reason_code=CODE_ABORTED,
+                        span_status="ok",
+                        detail={"error": str(exc)},
+                        message=exit_.message,
+                        stop_reason=exit_.stop_reason,
+                        span_error=str(exc),
                     )
-                    close_turn(exit_.message, stop_reason=exit_.stop_reason)
                     outcome = self._finalize(exit_.result)
                     return outcome
                 # 本轮 user 消息没被回答，撤掉它：
@@ -1080,14 +1087,16 @@ class AgentLoop:
                         )
                     )
                 error_text = str(exc)
-                record_abnormal_termination(
-                    CODE_LLM_ERROR,
-                    "llm_error",
+                record_termination(
+                    stop_kind="llm_error",
                     verdict="block",
-                    status="error",
-                    error=error_text,
+                    reason_code=CODE_LLM_ERROR,
+                    span_status="error",
+                    detail={"error": error_text},
+                    stop_reason="error",
+                    turn_error=error_text,
+                    span_error=error_text,
                 )
-                close_turn(stop_reason="error", error=error_text)
                 failure_outcome = RunOutcome(
                     status="failed",
                     code=CODE_LLM_ERROR,
@@ -1101,14 +1110,15 @@ class AgentLoop:
                     current_stream.discard("aborted")
                     current_stream = None
                 error_text = "cancelled"
-                record_abnormal_termination(
-                    CODE_ABORTED,
-                    "aborted",
+                record_termination(
+                    stop_kind="aborted",
                     verdict="accept",
-                    status="ok",
-                    error=error_text,
+                    reason_code=CODE_ABORTED,
+                    span_status="ok",
+                    detail={"error": error_text},
+                    stop_reason="aborted",
+                    span_error=error_text,
                 )
-                close_turn(stop_reason="aborted")
                 failure_outcome = RunOutcome(
                     status="aborted",
                     code=CODE_ABORTED,
@@ -1123,14 +1133,16 @@ class AgentLoop:
                     current_stream.discard("llm_error")
                     current_stream = None
                 error_text = str(exc) or type(exc).__name__
-                record_abnormal_termination(
-                    CODE_INTERNAL_ERROR,
-                    "error",
+                record_termination(
+                    stop_kind="error",
                     verdict="block",
-                    status="error",
-                    error=error_text,
+                    reason_code=CODE_INTERNAL_ERROR,
+                    span_status="error",
+                    detail={"error": error_text},
+                    stop_reason="error",
+                    turn_error=error_text,
+                    span_error=error_text,
                 )
-                close_turn(stop_reason="error", error=error_text)
                 failure_outcome = RunOutcome(
                     status="failed",
                     code=CODE_INTERNAL_ERROR,
@@ -1241,24 +1253,17 @@ class AgentLoop:
         每轮都取最新快照：运行中被禁用的工具要能从模型可见范围里消失；
         执行上下文在此基础上注入本轮中止信号、会话 trace_id 与轮次编号
         （功能点：事件/决策审计/执行审计/治理共享同一条追踪 ID 与轮次）。
+        非持久化的业务上下文（计划进度卡等）不在这里组装：由
+        hooks.context_transforms 在调模型前注入请求视图，内核不感知业务。
 
         Args:
             signal: 本轮中止信号。
             round_no: 当前轮次编号（供决策/执行审计标注；可空）。
 
         Returns:
-            包含最新快照、工具声明与执行上下文的上下文对象。
+            包含最新快照、工具声明与执行上下文的 RoundContext。
         """
         snapshot = self._current_snapshot()
-        # 功能点（planning）：每轮组装上下文时刷新计划进度卡（由装配层注入
-        # 的 plan_context_provider 提供；失败只告警不打断主循环）
-        plan_context: str | None = None
-        if self._plan_context_provider is not None:
-            try:
-                plan_context = self._plan_context_provider()
-            except Exception:  # noqa: BLE001 - 计划卡是辅助上下文，失败即降级
-                logger.warning("plan_context_provider_failed")
-                plan_context = None
         return RoundContext(
             snapshot=snapshot,
             tools=snapshot.provider_tools(),
@@ -1268,7 +1273,6 @@ class AgentLoop:
                 signal=signal,
                 round_no=round_no,
             ),
-            plan_context=plan_context,
         )
 
     def _current_snapshot(self) -> ToolSnapshot:

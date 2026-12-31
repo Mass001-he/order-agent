@@ -7,6 +7,8 @@
 分两层：
 - LoopResult：loop 内核停止时给出的原始事实（怎么停的、用了多少轮、文本）；
 - RunOutcome：经 finalize（严格模式）映射后对外交付的业务结果。
+另提供 RoundContext：每轮推理前组装好的上下文（快照 / 工具声明 / 执行上下文），
+作为上下文变换钩子（hooks.context_transforms）的只读入参。
 
 严格模式（显式完成声明）：只有 terminal 工具成功执行、或护栏显式裁决
 completed=True，才算业务完成；模型自然停（不再调工具）只算"对话正常收束"，
@@ -23,7 +25,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..llm.contracts import Message
-from ..runtime.contracts import ToolCall
+from ..runtime.contracts import ExecutionContext, ToolCall
+from ..runtime.registry import ToolSnapshot
 from ..runtime.results import ControlledToolResult
 
 # 对外运行状态：
@@ -62,6 +65,24 @@ CODE_OUTPUT_TRUNCATED = "OUTPUT_TRUNCATED"
 CODE_LLM_ERROR = "LLM_ERROR"
 CODE_INTERNAL_ERROR = "INTERNAL_ERROR"
 CODE_ABORTED = "ABORTED"
+
+
+@dataclass(frozen=True, slots=True)
+class RoundContext:
+    """一轮推理前组装好的上下文：最新快照、工具声明与执行上下文。
+
+    功能点：上下文变换钩子（hooks.context_transforms）的入参契约，业务 hook
+    只读它，不改内核状态。
+
+    Attributes:
+        snapshot: 本轮可见的工具快照。
+        tools: 本轮给模型的工具声明（provider 格式）。
+        context: 带中止信号 / round_no / trace_id 的执行上下文。
+    """
+
+    snapshot: ToolSnapshot
+    tools: list[dict[str, Any]]
+    context: ExecutionContext
 
 
 @dataclass(frozen=True, slots=True)

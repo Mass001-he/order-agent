@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict
 
 from order_agent.agent import (
     DEFAULT_SYSTEM_PROMPT,
+    AgentHooks,
     AgentLoop,
     AgentLoopOptions,
     LoopGuard,
@@ -398,8 +399,7 @@ def test_max_rounds_reports_max_turns_exceeded() -> None:
         _local_runtime(),
         _context(),
         options=AgentLoopOptions(
-            finish_turn=guard.after_turn,
-            finalize=guard.finalize,
+            hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
         ),
     )
 

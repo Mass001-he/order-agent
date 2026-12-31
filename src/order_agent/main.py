@@ -43,6 +43,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from .agent.context_budget import make_context_budget_transform
 from .agent.events import (
     AgentEvent,
     MessageDiscarded,
@@ -54,6 +55,7 @@ from .agent.events import (
     TurnStart,
 )
 from .agent.guard import LoopGuard, MaxRoundsGuard
+from .agent.hooks import AgentHooks, ContextTransform
 from .agent.loop import AgentLoop
 from .agent.options import AgentLoopOptions
 from .agent.progress import ProgressGuard
@@ -97,7 +99,7 @@ from .permissions import merge_allowlists
 from .planning import (
     PlanStore,
     SqlitePlanStore,
-    make_plan_context_provider,
+    make_plan_context_transform,
     make_plan_probe,
     render_plan_detail,
 )
@@ -996,7 +998,8 @@ async def _agent_session(
 
     功能点（planning）：plan_store 非 None 时：
     - 工具链选项补上 plan_llm（create_plan/replan 内部拆解步骤用同一客户端）；
-    - AgentLoop 每轮通过 plan_context_provider 把活跃计划进度卡临时拼进 system；
+    - AgentLoop 的 hooks.context_transforms 挂上 make_plan_context_transform，
+      每轮把活跃计划进度卡临时拼进请求视图（不写历史）；
     - ProgressGuard.plan_probe 用「已完成步骤数」作为计划推进游标；
     - 系统提示词切换为 PLANNING_SYSTEM_PROMPT（含规划规则）。
     """
@@ -1052,14 +1055,35 @@ async def _agent_session(
                     MaxRoundsGuard(settings.agent_max_rounds),
                 ]
             )
+            # 功能点（业务 hook 接线）：上下文变换链在装配层组装，loop 内核不感知业务
+            context_transforms: list[ContextTransform] = []
+            if settings.agent_context_budget_chars > 0:
+                # 功能点（上下文预算）：模型调用前压缩本轮请求视图里最旧的 tool 消息
+                context_transforms.append(
+                    make_context_budget_transform(
+                        max_chars=settings.agent_context_budget_chars,
+                        trace_id=chain.context.trace_id,
+                        decision_auditor=stack.decision_auditor,
+                        trace=stack.trace_sink,
+                        user_id=chain.context.user_id,
+                        tenant_id=chain.context.tenant_id,
+                    )
+                )
+            if plan_store is not None:
+                # 功能点（planning）：每轮把活跃计划进度卡临时拼进请求视图（不写历史）
+                context_transforms.append(
+                    make_plan_context_transform(
+                        plan_store,
+                        trace_id=chain.context.trace_id,
+                    )
+                )
             agent = AgentLoop(
                 llm,
                 chain.snapshot,
                 chain.runtime,
                 chain.context,
                 options=AgentLoopOptions(
-                    # 功能点（planning）：挂了计划库时启用 planning 规则提示词；
-                    # 每轮把当前活跃计划的进度卡临时拼进 system 前缀（不写历史）
+                    # 功能点（planning）：挂了计划库时启用 planning 规则提示词
                     system_prompt=(
                         PLANNING_SYSTEM_PROMPT
                         if plan_store is not None
@@ -1071,26 +1095,16 @@ async def _agent_session(
                     snapshot_provider=chain.refresh,
                     quota=quota,
                     call_retry_budget=settings.agent_call_retry_budget,
-                    finish_turn=guard.after_turn,
-                    finalize=guard.finalize,
-                    # 功能点：v2 治理链路装配（结果治理 / 决策审计 / trace / 上下文预算）
+                    # 功能点：阶段钩子统一收在 hooks（上下文变换 / 停止护栏 / 结果映射）
+                    hooks=AgentHooks(
+                        context_transforms=tuple(context_transforms),
+                        finish_turn=guard.after_turn,
+                        finalize=guard.finalize,
+                    ),
+                    # 功能点：v2 治理链路装配（结果治理 / 决策审计 / trace）
                     governor=stack.governor,
                     decision_auditor=stack.decision_auditor,
                     trace_sink=stack.trace_sink,
-                    context_budget_chars=(
-                        settings.agent_context_budget_chars
-                        if settings.agent_context_budget_chars > 0
-                        else None
-                    ),
-                    # 功能点（planning）：每轮提供「当前计划状态」进度卡
-                    plan_context_provider=(
-                        make_plan_context_provider(
-                            plan_store,
-                            trace_id=chain.context.trace_id,
-                        )
-                        if plan_store is not None
-                        else None
-                    ),
                 ),
             )
             _print_banner(settings, model, chain)

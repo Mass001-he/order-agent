@@ -21,6 +21,7 @@ import pytest
 from order_agent.agent import (
     DEFAULT_SYSTEM_PROMPT,
     AgentEvent,
+    AgentHooks,
     AgentLoop,
     AgentLoopOptions,
     LoopGuard,
@@ -481,7 +482,10 @@ def test_max_rounds_streams_each_round_and_reports_max_rounds() -> None:
         ]
     )
     guard = LoopGuard([MaxRoundsGuard(2)])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
     recorder = _Recorder()
 
     result = asyncio.run(agent.run("查一下", on_event=recorder))

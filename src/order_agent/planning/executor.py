@@ -9,7 +9,8 @@
   2. render_snapshot：工具出参使用的只读快照（步骤 + 就绪列表 + 进度统计）；
   3. render_card：每轮注入给模型的「当前计划状态」进度卡文本；
   4. completed_count：给 ProgressGuard.plan_probe 的计划游标（计划推进维度）；
-  5. make_plan_context_provider：AgentLoop 每轮上下文钩子（计划进度卡）；
+  5. make_plan_context_transform：AgentLoop 的上下文变换钩子（计划进度卡，
+     对齐 pi 的 transformContext，不写对话历史）；
   6. make_finish_task_plan_gate：finish_task 的业务预检查——存在活跃未完成
      计划时拒绝收束（严格完成契约的硬约束，卡在 precheck 而非护栏：
      因为 terminal 判定早于 finish_turn 护栏）。
@@ -24,8 +25,11 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型标注，避免 import 期依赖 agent 包
-    from ..agent.contracts import TurnReport
+    from ..agent.contracts import RoundContext, TurnReport
+    from ..agent.hooks import ContextTransform
+    from ..llm.contracts import Message
 
+from ..agent.hooks import append_system_context
 from ..runtime.contracts import (
     BusinessPrecheck,
     ExecutionContext,
@@ -182,21 +186,38 @@ def render_plan_detail(plan: Plan, events: Sequence[PlanEvent] = ()) -> str:
     return "\n".join(lines)
 
 
-def make_plan_context_provider(
+# 计划进度卡拼进请求 system 前缀时的固定分隔头
+PLAN_CONTEXT_HEADER = "\n\n[当前计划状态]\n"
+
+
+def make_plan_context_transform(
     store: PlanStore,
     *,
     trace_id: str,
-) -> Callable[[], str | None]:
-    """构造 AgentLoop 的每轮计划进度卡提供方（plan_context_provider）。
+) -> ContextTransform:
+    """构造 AgentLoop 的计划进度卡上下文变换钩子（计划进度卡）。
 
-    每轮推理前读取当前会话的活跃计划并渲染进度卡；
-    由 AgentLoop 临时拼进请求的 system 前缀（不写入历史消息）。
+    功能点（planning）：每轮推理前读取当前会话的活跃计划并渲染进度卡，
+    经 append_system_context 临时拼进请求视图的 system 前缀（不写对话历史）；
+    内部异常由 loop 的变换链统一降级（告警并保留上一步视图）。
+
+    Args:
+        store: 计划存储。
+        trace_id: 当前会话追踪 ID（取该 trace 下的活跃计划）。
+
+    Returns:
+        上下文变换钩子（同步 callable：messages, round_ctx -> 新消息列表）。
     """
 
-    def provider() -> str | None:
-        return render_card(store.find_active(trace_id=trace_id))
+    def transform(
+        messages: Sequence[Message], _round_ctx: RoundContext
+    ) -> list[Message]:
+        card = render_card(store.find_active(trace_id=trace_id))
+        return append_system_context(
+            messages, card, header=PLAN_CONTEXT_HEADER
+        )
 
-    return provider
+    return transform
 
 
 def make_plan_probe(
@@ -254,9 +275,10 @@ def make_finish_task_plan_gate(store: PlanStore) -> BusinessPrecheck:
 
 
 __all__ = [
+    "PLAN_CONTEXT_HEADER",
     "completed_count",
     "make_finish_task_plan_gate",
-    "make_plan_context_provider",
+    "make_plan_context_transform",
     "make_plan_probe",
     "plan_summary",
     "ready_step_ids",

@@ -1,6 +1,6 @@
 """Agent 层：提示词、契约、护栏、工具调用适配、事件与主循环。"""
 
-from .context_budget import apply_context_budget
+from .context_budget import make_context_budget_transform
 from .contracts import (
     CODE_ABORTED,
     CODE_GUARD_ERROR,
@@ -44,6 +44,12 @@ from .guard import (
     MaxRoundsGuard,
     finalize_outcome,
 )
+from .hooks import (
+    AgentHooks,
+    ContextTransform,
+    append_system_context,
+    apply_context_transforms,
+)
 from .loop import AgentLoop, detect_termination
 from .options import AgentLoopOptions
 from .progress import DEFAULT_STAGNATION_WINDOW, ProgressGuard
@@ -78,11 +84,13 @@ __all__ = [
     "SYSTEM_PROMPT",
     "AgentEnd",
     "AgentEvent",
+    "AgentHooks",
     "AgentLoop",
     "AgentLoopOptions",
     "AgentStart",
     "ApprovalRequested",
     "ApprovalResolved",
+    "ContextTransform",
     "GuardPolicy",
     "GuardVerdict",
     "LoopGuard",
@@ -104,9 +112,11 @@ __all__ = [
     "TurnEnd",
     "TurnReport",
     "TurnStart",
-    "apply_context_budget",
+    "append_system_context",
+    "apply_context_transforms",
     "detect_termination",
     "finalize_outcome",
+    "make_context_budget_transform",
     "parse_tool_calls",
     "to_provider_tool_message",
 ]

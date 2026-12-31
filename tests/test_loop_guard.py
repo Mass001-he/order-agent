@@ -29,6 +29,7 @@ import pytest
 from order_agent.agent import (
     AgentEnd,
     AgentEvent,
+    AgentHooks,
     AgentLoop,
     AgentLoopOptions,
     AgentStart,
@@ -242,7 +243,10 @@ def test_natural_stop_is_not_completion() -> None:
     llm = StreamLLM([_text("您好，想喝点什么？")])
     policy = RecordingPolicy()
     guard = LoopGuard([policy])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
 
     result = _run(agent, "你好")
 
@@ -281,7 +285,10 @@ def test_finish_task_marks_completed_and_stops_immediately() -> None:
     policy = RecordingPolicy()
     # 即使 max_rounds=1，terminal 终止轮也不进入护栏，不会被误判超限
     guard = LoopGuard([policy, MaxRoundsGuard(1)])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
 
     result = _run(agent, "帮我下单")
 
@@ -458,7 +465,10 @@ def test_loop_guard_stops_when_round_budget_is_exhausted() -> None:
     )
     policy = RecordingPolicy()
     guard = LoopGuard([policy, MaxRoundsGuard(2)])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
 
     result = _run(agent, "一直查")
 
@@ -490,7 +500,10 @@ def test_max_rounds_does_not_misreport_a_natural_stop_on_the_last_round() -> Non
         ]
     )
     guard = LoopGuard([MaxRoundsGuard(2)])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
 
     result = _run(agent, "查一下")
 
@@ -516,7 +529,10 @@ def test_custom_policy_can_explicitly_declare_completion() -> None:
         )
     )
     guard = LoopGuard([completer])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
 
     result = _run(agent, "做完它")
 
@@ -534,7 +550,10 @@ def test_aborted_turn_does_not_call_finish_turn() -> None:
     llm = StreamLLM([_aborted_text("说到一半")])
     policy = RecordingPolicy()
     guard = LoopGuard([policy])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
 
     result = _run(agent, "你好")
 
@@ -558,7 +577,10 @@ def test_finish_turn_exception_fails_closed() -> None:
     )
     exploding = ExplodingPolicy("护栏崩了")
     guard = LoopGuard([exploding])
-    agent = _agent(llm, finish_turn=guard.after_turn, finalize=guard.finalize)
+    agent = _agent(
+        llm,
+        hooks=AgentHooks(finish_turn=guard.after_turn, finalize=guard.finalize),
+    )
     recorder = _Recorder()
 
     result = asyncio.run(agent.run("查一下", on_event=recorder))
@@ -590,7 +612,7 @@ def test_finalize_exception_fails_closed_and_keeps_text() -> None:
         raise RuntimeError("映射崩了")
 
     llm = StreamLLM([_text("模型回复正文")])
-    agent = _agent(llm, finalize=exploding_finalize)
+    agent = _agent(llm, hooks=AgentHooks(finalize=exploding_finalize))
     recorder = _Recorder()
 
     result = asyncio.run(agent.run("你好", on_event=recorder))
@@ -614,7 +636,7 @@ def test_finalize_exception_keeps_partial_text_on_truncation() -> None:
         raise ValueError("二次映射失败")
 
     llm = StreamLLM([_truncated("说到一半")])
-    agent = _agent(llm, finalize=exploding_finalize)
+    agent = _agent(llm, hooks=AgentHooks(finalize=exploding_finalize))
 
     result = _run(agent, "讲个长故事")
 

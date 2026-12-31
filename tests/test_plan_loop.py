@@ -7,8 +7,12 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
-from order_agent.agent import AgentLoop, AgentLoopOptions
-from order_agent.agent.model_step import PLAN_CONTEXT_HEADER, with_plan_context
+from order_agent.agent import (
+    AgentHooks,
+    AgentLoop,
+    AgentLoopOptions,
+    append_system_context,
+)
 from order_agent.llm.contracts import (
     ChatDelta,
     ChatResponse,
@@ -18,9 +22,10 @@ from order_agent.llm.contracts import (
     ToolCallRequest,
 )
 from order_agent.planning import (
+    PLAN_CONTEXT_HEADER,
     InMemoryPlanStore,
     StepSpec,
-    make_plan_context_provider,
+    make_plan_context_transform,
 )
 from order_agent.toolchain import ToolchainOptions, build_toolchain
 
@@ -87,13 +92,13 @@ def _tool_response(call_id: str, name: str, arguments: str) -> ChatResponse:
 # ---------------------------------------------------------------- 进度卡拼接
 
 
-def test_with_plan_context_appends_card_to_system_message() -> None:
+def test_append_system_context_appends_card_to_system_message() -> None:
     """有 system 消息时把进度卡拼到第一条 system 末尾，且不修改原消息列表。"""
     messages: list[Message] = [
         {"role": "system", "content": BASE_PROMPT},
         {"role": "user", "content": "你好"},
     ]
-    injected = with_plan_context(messages, "计划卡内容")
+    injected = append_system_context(messages, "计划卡内容", header=PLAN_CONTEXT_HEADER)
 
     assert injected[0]["content"] == BASE_PROMPT + PLAN_CONTEXT_HEADER + "计划卡内容"
     assert injected[1] == {"role": "user", "content": "你好"}
@@ -102,22 +107,22 @@ def test_with_plan_context_appends_card_to_system_message() -> None:
     assert len(messages) == 2
 
 
-def test_with_plan_context_inserts_system_when_absent() -> None:
+def test_append_system_context_inserts_system_when_absent() -> None:
     """历史里没有 system 消息时，在最前面插入一条 system 承载进度卡。"""
     messages: list[Message] = [{"role": "user", "content": "你好"}]
-    injected = with_plan_context(messages, "计划卡内容")
+    injected = append_system_context(messages, "计划卡内容", header=PLAN_CONTEXT_HEADER)
 
     assert injected[0] == {"role": "system", "content": "计划卡内容"}
     assert injected[1] == {"role": "user", "content": "你好"}
     assert len(messages) == 1
 
 
-def test_with_plan_context_noop_when_card_missing() -> None:
+def test_append_system_context_noop_when_card_missing() -> None:
     """无进度卡（None / 空串）时原样返回新列表。"""
     messages: list[Message] = [{"role": "user", "content": "你好"}]
 
     for empty in (None, ""):
-        result = with_plan_context(messages, empty)
+        result = append_system_context(messages, empty, header=PLAN_CONTEXT_HEADER)
         assert result == messages
         assert result is not messages
 
@@ -126,12 +131,14 @@ def test_with_plan_context_noop_when_card_missing() -> None:
 
 
 def test_agent_loop_injects_plan_card_each_round_without_polluting_history() -> None:
-    """AgentLoop 每轮调 plan_context_provider 拼进请求；对话历史本身不被写入进度卡。"""
+    """AgentLoop 每轮调 context transform 拼进请求视图；对话历史不被写入进度卡。"""
     calls: list[int] = []
 
-    def provider() -> str:
+    def transform(messages: Sequence[Message], _round_ctx: Any) -> list[Message]:
         calls.append(1)
-        return f"计划卡#{len(calls)}"
+        return append_system_context(
+            messages, f"计划卡#{len(calls)}", header=PLAN_CONTEXT_HEADER
+        )
 
     store = InMemoryPlanStore()
     chain = build_toolchain(
@@ -155,7 +162,7 @@ def test_agent_loop_injects_plan_card_each_round_without_polluting_history() -> 
         chain.context,
         options=AgentLoopOptions(
             system_prompt=BASE_PROMPT,
-            plan_context_provider=provider,
+            hooks=AgentHooks(context_transforms=(transform,)),
         ),
     )
 
@@ -178,10 +185,10 @@ def test_agent_loop_injects_plan_card_each_round_without_polluting_history() -> 
     )[0]
 
 
-def test_agent_loop_degrades_when_plan_context_provider_fails() -> None:
-    """进度卡提供方异常时降级为无进度卡，不影响本轮对话。"""
+def test_agent_loop_degrades_when_plan_context_transform_fails() -> None:
+    """进度卡变换异常时降级为无进度卡，不影响本轮对话。"""
 
-    def broken_provider() -> str:
+    def broken_transform(messages: Sequence[Message], _round_ctx: Any) -> list[Message]:
         raise RuntimeError("plan store down")
 
     store = InMemoryPlanStore()
@@ -201,7 +208,7 @@ def test_agent_loop_degrades_when_plan_context_provider_fails() -> None:
         chain.context,
         options=AgentLoopOptions(
             system_prompt=BASE_PROMPT,
-            plan_context_provider=broken_provider,
+            hooks=AgentHooks(context_transforms=(broken_transform,)),
         ),
     )
 
@@ -245,9 +252,11 @@ def test_loop_finish_task_blocked_while_active_plan_exists() -> None:
         chain.context,
         options=AgentLoopOptions(
             system_prompt=BASE_PROMPT,
-            # 功能点（planning）：每轮进度卡直接由活跃计划渲染
-            plan_context_provider=make_plan_context_provider(
-                store, trace_id="trace-loop"
+            # 功能点（planning）：每轮进度卡经上下文变换钩子由活跃计划渲染
+            hooks=AgentHooks(
+                context_transforms=(
+                    make_plan_context_transform(store, trace_id="trace-loop"),
+                )
             ),
         ),
     )
@@ -454,8 +463,10 @@ def test_loop_create_plan_update_steps_and_finish_task_end_to_end() -> None:
         chain.context,
         options=AgentLoopOptions(
             system_prompt=BASE_PROMPT,
-            plan_context_provider=make_plan_context_provider(
-                store, trace_id="trace-e2e"
+            hooks=AgentHooks(
+                context_transforms=(
+                    make_plan_context_transform(store, trace_id="trace-e2e"),
+                )
             ),
         ),
     )

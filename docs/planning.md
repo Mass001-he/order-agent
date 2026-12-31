@@ -75,7 +75,7 @@ src/order_agent/planning/
 ```
 main.py 装配（创建 SqlitePlanStore，传 ToolchainOptions / AgentLoopOptions）
   -> toolchain.py 挂载七个计划工具 + 给 finish_task 注入计划完成预检查
-  -> AgentLoop 每轮 plan_context_provider 注入「当前计划状态」进度卡（不改历史）
+  -> AgentLoop 每轮执行 hooks.context_transforms（预算压缩 + 计划进度卡），进度卡只拼请求视图不改历史
   -> LLM 调计划工具
   -> ToolRuntime 八道闸门 → 业务预检查 → timeout → handler（含拆解 LLM 调用）
   -> ResultGovernor 结果治理 → 决策/执行双审计 → trace span
@@ -251,7 +251,7 @@ close() -> None
 | `render_summary(plan)` | 一行摘要：`计划 plan-xxx：goal（状态=active，进度 1/3，版本 v2，修订 0/2）` |
 | `plan_summary(plan)` | `PlanSummary`（list_plans 列表项） |
 | `render_card(plan \| None)` | 每轮注入的「当前计划状态」进度卡（摘要、约束、进行中、可执行步骤+验收标准，最多 12 条）；无计划返回 `None` |
-| `make_plan_context_provider(store, *, trace_id)` | 返回 `() -> str \| None`：每轮取活跃计划并 `render_card` |
+| `make_plan_context_transform(store, *, trace_id)` | 返回上下文变换钩子 `ContextTransform`：每轮取活跃计划并 `render_card`，经 `append_system_context` 拼进请求视图 |
 | `make_plan_probe(store, *, trace_id=None)` | 返回 `(TurnReport) -> int \| None`：计划游标 = 已完成步骤数，供 `ProgressGuard.plan_probe` 判断「计划是否推进」 |
 | `make_finish_task_plan_gate(store)` | 返回 `BusinessPrecheck`：当前会话存在 active 计划时抛 `PLAN_NOT_COMPLETED`（消息含 plan_id 与剩余步骤），无计划/已完成/已取消放行 |
 
@@ -266,8 +266,9 @@ close() -> None
 
 - 进度卡反映的是"当前计划状态"，每轮都会变化；写进历史会膨胀上下文、破坏 tool_call 与回执配对、
   干扰上下文压缩；
-- `agent/model_step.py::with_plan_context` 只在请求发出前临时把进度卡拼到第一条 system 消息末尾，
-  历史 `self._messages` 保持原样。
+- `planning/executor.py::make_plan_context_transform` 作为 `hooks.context_transforms` 的一环，
+  只在请求发出前经 `agent/hooks.py::append_system_context` 把进度卡拼到第一条 system 消息末尾
+  （请求视图副本），历史 `self._messages` 保持原样。
 
 ---
 
@@ -392,25 +393,26 @@ close() -> None
   - 本地工具之后挂载 `build_plan_tools(plan_store, llm=plan_llm, default_max_revisions=plan_max_revisions)`：
     重名冲突跳过、denied 名单标记、`healthy.update(dependencies)`（把 `plan-store` 标为健康）。
 
-### 8.2 `src/order_agent/agent/options.py`
+### 8.2 `src/order_agent/agent/options.py` / `agent/hooks.py`
 
-- `AgentLoopOptions.plan_context_provider: Callable[[], str | None] | None = None`：
-  每轮取最新计划进度卡的钩子（不写入历史消息）。
+- `AgentLoopOptions.hooks: AgentHooks | None = None`：阶段钩子统一收口——
+  `context_transforms`（每轮调模型前的上下文变换链，接收 `RoundContext`）、
+  `finish_turn`（停止护栏）、`finalize`（退出结果映射）；
+- `agent/hooks.py`：`append_system_context(messages, text, *, header)` 不修改原消息；
+  变换链逐环隔离拷贝，单环异常降级告警（`context_transform_failed`）并保留上一步视图。
 
-### 8.3 `src/order_agent/agent/model_step.py`
+### 8.3 `src/order_agent/agent/model_step.py` / `planning/executor.py`
 
-- `RoundContext.plan_context: str | None = None`；
-- `PLAN_CONTEXT_HEADER = "\n\n[当前计划状态]\n"`；
-- `with_plan_context(messages, plan_context)`：不修改原 messages；有 system 则把进度卡追加到第一条
-  system 的 content 末尾；无 system 则在最前插入一条 system；
-- `call_model`：`request_messages = with_plan_context(messages, round_ctx.plan_context)`，
-  `llm.astream(messages=request_messages, ...)`。
+- `RoundContext` 迁至 `agent/contracts.py`（snapshot / tools / context：signal、round_no、trace_id）；
+- `PLAN_CONTEXT_HEADER = "\n\n[当前计划状态]\n"` 与 `make_plan_context_transform(store, *, trace_id)`
+  位于 `planning/executor.py`，内部调 `append_system_context`；
+- `call_model` 直接发送请求视图 `llm.astream(messages=request_messages, ...)`，不感知业务上下文。
 
 ### 8.4 `src/order_agent/agent/loop.py`
 
-- `__init__`：`self._plan_context_provider = opts.plan_context_provider`；
-- `_assemble_round`：每轮调用 provider 取进度卡并放入 `RoundContext(plan_context=...)`；
-  provider 异常只 `logger.warning("plan_context_provider_failed")` 并降级为 `None`，不打断主循环。
+- `__init__`：从 `opts.hooks` 取出 `context_transforms` / `finish_turn` / `finalize`；
+- 每轮调模型前：`apply_context_transforms(self._context_transforms, self._messages, round_ctx)`
+  得到请求视图，单环异常由变换链统一降级（告警 `context_transform_failed`），不打断主循环。
 
 ### 8.5 `src/order_agent/config.py` / `.env.example`
 
@@ -434,7 +436,9 @@ close() -> None
     —— 已完成步骤数上升即强进展，清零无进展停滞计数；
   - `MaxRoundsGuard(settings.agent_max_rounds)`；
   - `AgentLoopOptions(system_prompt=PLANNING_SYSTEM_PROMPT if plan_store else DEFAULT_SYSTEM_PROMPT,
-    plan_context_provider=make_plan_context_provider(plan_store, trace_id=chain.context.trace_id) if plan_store else None, ...)`。
+    hooks=AgentHooks(context_transforms=(预算压缩 transform?, 计划进度卡 transform?), finish_turn=guard.after_turn, finalize=guard.finalize), ...)`：
+    预算压缩 transform（`make_context_budget_transform`）仅在 `agent_context_budget_chars > 0` 时挂，
+    计划进度卡 transform（`make_plan_context_transform`）在 `plan_store` 非空时挂。
 - 可观测与查看入口（功能点：终端验证 planning 执行过程）：
   - `--show-tools`：`_StreamPrinter` 额外订阅轮次与工具事件——`turn_start/end` 打印 `[轮次 N]`
     与 `[轮次 N 结束] stop_reason=… 工具结果=N`，`tool_execution_start/end` 打印 `[工具]` 参数与
@@ -447,8 +451,8 @@ close() -> None
 
 ```
 用户输入
-  -> AgentLoop._assemble_round：调 plan_context_provider -> render_card(活跃计划) -> RoundContext.plan_context
-  -> call_model：with_plan_context(messages, plan_context) -> llm.astream
+  -> AgentLoop 组装 RoundContext -> apply_context_transforms（预算压缩 + 计划进度卡 transform）
+  -> call_model：发送请求视图（进度卡只拼 system 前缀，不写历史）-> llm.astream
   -> LLM 返回 tool_calls（如 create_plan / update_plan_step / finish_task）
   -> ToolDispatcher -> ToolRuntime.invoke
         闸门 1-8（白名单/RBAC/审批/参数/超时/依赖健康…）
@@ -479,11 +483,11 @@ close() -> None
   cancel 幂等与拒绝、replan 预检不调 LLM（未知/跨会话/已取消/预算/空白理由/无 LLM）、
   replan 成功保留已完成步骤与提示内容、replan 坏 JSON 不改计划、toolchain 挂载 7 工具 +
   finish_task precheck、权限白名单摘除、runtime 调用读工具与无 LLM 创建错误、
-  finish_task 预检查阻挡与放行、ready_steps/快照/摘要/进度卡渲染、context provider 与
+  finish_task 预检查阻挡与放行、ready_steps/快照/摘要/进度卡渲染、计划进度卡 transform 与
   plan_probe、ProgressGuard 用 plan_probe 清零停滞计数。
 - `tests/test_plan_loop.py`：
-  `with_plan_context` 拼接/插入/空操作且不修改原消息、AgentLoop 每轮注入进度卡且不污染历史、
-  provider 异常降级、活跃计划存在时 finish_task 被拦（错误回执进入下轮上下文）、
+  `append_system_context` 拼接/插入/空操作且不修改原消息、AgentLoop 每轮注入进度卡且不污染历史、
+  变换异常降级、活跃计划存在时 finish_task 被拦（错误回执进入下轮上下文）、
   全链路端到端（主模型 create_plan → 拆解 LLM → 进度卡注入 → update_plan_step start/complete →
   plan 自动 completed → finish_task 放行、RunOutcome.completed=True 且 artifact 携带 plan_id）。
 - `tests/test_cli_plan_view.py`：`render_plan_detail` 渲染、`_StreamPrinter(show_tools=True)` 过程打印、
@@ -527,7 +531,7 @@ close() -> None
 | 计划工具写操作为何免审批？ | `effect="idempotent_write"` | 内部治理状态写入，带版本乐观锁与幂等语义；避免人工交互卡死主循环 |
 | 如何防止 LLM 疯狂改计划？ | `max_revisions` 预算 + `expected_version` 乐观锁 + reason 必填 | 修订次数到顶后只能继续执行 |
 | 活跃计划未完成如何阻止提前收束？ | `finish_task` 的 `BusinessPrecheck` | terminal 判定早于 `finish_turn` 护栏；预检查把错误回执给模型引导继续 |
-| 进度卡为何每轮刷新但不入历史？ | `with_plan_context` 临时拼接请求副本 | 避免上下文膨胀、tool_call 配对破坏与压缩干扰 |
+| 进度卡为何每轮刷新但不入历史？ | `apply_context_transforms` + `append_system_context` 临时拼接请求副本 | 避免上下文膨胀、tool_call 配对破坏与压缩干扰 |
 | 多步计划会不会被无进展护栏误杀？ | `ProgressGuard.plan_probe` = 已完成步骤数 | 每完成一步即强进展，清零停滞计数 |
 | 计划落库格式？ | SQLite WAL + 幂等 schema.sql + 整计划事务替换步骤 | 与 approvals/audit 实现口径一致，便于测试与替换 PG |
 | 拆解结果不可信如何处理？ | 白名单字段归一化丢弃额外字段 + 限 12 步 + Store 图校验 | 防模型预置 status/注入多余字段与上下文爆炸 |

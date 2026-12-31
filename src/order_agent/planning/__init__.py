@@ -5,14 +5,14 @@
 - store.py：PlanStore 协议 + 内存实现 + SQLite 实现（DAG 校验、版本乐观锁、
   状态迁移、修订预算、事件历史）；
 - executor.py：确定性查询与装配辅助（ready_steps / render_snapshot /
-  render_card / plan_probe / finish_task 计划完成闸门 / 每轮进度卡提供方）；
+  render_card / plan_probe / finish_task 计划完成闸门 / 每轮进度卡上下文钩子）；
 - tools.py：七个计划工具 ToolDefinition（增删改查 + 流程控制）；handler 已实现
   （create_plan / replan 内部调拆解 LLM，其余为 Store 转接）；
 - prompts.py：create_plan / replan 内部 LLM 拆解步骤用的提示词。
 
 调用关系（从外到内）：
     main.py 装配 → toolchain.py 挂载工具 + finish_task precheck
-    → AgentLoop 每轮 plan_context_provider 注入进度卡
+    → AgentLoop 每轮经 hooks.context_transforms 注入计划进度卡（make_plan_context_transform）
     → LLM 调计划工具 → runtime 八道闸门/结果治理/审计 → handler TODO → PlanStore
 """
 
@@ -44,9 +44,10 @@ from .contracts import (
     utc_iso,
 )
 from .executor import (
+    PLAN_CONTEXT_HEADER,
     completed_count,
     make_finish_task_plan_gate,
-    make_plan_context_provider,
+    make_plan_context_transform,
     make_plan_probe,
     plan_summary,
     ready_step_ids,
@@ -95,6 +96,7 @@ __all__ = [
     "LIST_PLANS_TOOL",
     "PATCH_PLAN_TOOL",
     "PLAN_ALREADY_ACTIVE",
+    "PLAN_CONTEXT_HEADER",
     "PLAN_DECOMPOSE_FAILED",
     "PLAN_DECOMPOSE_INVALID",
     "PLAN_LLM_UNAVAILABLE",
@@ -136,7 +138,7 @@ __all__ = [
     "build_replan_user_prompt",
     "completed_count",
     "make_finish_task_plan_gate",
-    "make_plan_context_provider",
+    "make_plan_context_transform",
     "make_plan_probe",
     "plan_summary",
     "ready_step_ids",
